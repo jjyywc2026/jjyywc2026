@@ -381,7 +381,7 @@ class AdminBaseTab:
         self.confirm_dialog(title, content, on_confirm)
 
     def form_dialog(self, title, fields, on_submit, submit_text="保存",
-                    need_confirm=True, confirm_msg="确定要保存修改吗？"):
+                    need_confirm=True, confirm_msg="确定要保存修改吗？", content_height=None):
         """通用表单对话框。fields = [(label, key, initial_value, type), ...]
         type: 'text'|'number'|'dropdown'(options) | 'textarea'
         need_confirm: 保存前是否二次确认（默认True）
@@ -446,7 +446,7 @@ class AdminBaseTab:
         dlg = ft.AlertDialog(
             title=ft.Text(title, size=16, weight=ft.FontWeight.BOLD),
             content=ft.Container(content=ft.Column(controls, spacing=10, scroll=ft.ScrollMode.ADAPTIVE),
-                                 width=dlg_w, padding=4),
+                                 width=dlg_w, padding=4, height=content_height),
             actions=[
                 ft.TextButton("取消", on_click=lambda e: self._close_dialog(dlg)),
                 ft.ElevatedButton(submit_text, on_click=do_submit,

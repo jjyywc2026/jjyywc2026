@@ -34,6 +34,7 @@ class WordsSettingsTab(AdminBaseTab):
             return None
 
     async def _load(self):
+        self._ensure_hint_columns()
         await asyncio.sleep(0.05)
 
         def _query_all():
@@ -42,7 +43,7 @@ class WordsSettingsTab(AdminBaseTab):
                 ("SELECT COUNT(*) as cnt FROM words", []),
                 ("SELECT COUNT(*) as cnt FROM units", []),
                 ("SELECT COUNT(*) as cnt FROM grades", []),
-                ("SELECT mode_id, word_length_min, word_length_max, weight_levels, score_per_game, time_limit, play_count_per_day, words_per_game, exp_num, min_score, max_score FROM english_mode_config ORDER BY mode_id", []),
+                ("SELECT mode_id, word_length_min, word_length_max, weight_levels, score_per_game, time_limit, play_count_per_day, words_per_game, exp_num, min_score, max_score, hint_after_wrong, hint_after_sec, hint_per_question, hint_per_round, hint_score_factor, hint_mode FROM english_mode_config ORDER BY mode_id", []),
                 ("SELECT mode_id, mode_name, category, description FROM difficulty_modes ORDER BY mode_id", []),
                 ("SELECT control_id, user_id, grade_id, volume_id, unit_id, enabled FROM practice_control ORDER BY user_id, grade_id, volume_id, unit_id", []),
                 ("SELECT grade_id, grade_name FROM grades ORDER BY grade_id", []),
@@ -111,8 +112,11 @@ class WordsSettingsTab(AdminBaseTab):
             tiles.append(self._list_tile(
                 ft.Icon(ft.Icons.GAMES, size=20, color=ft.Colors.TEAL_600),
                 ft.Text(f"{mname} (ID:{mid}){cat_label}", size=12, weight=ft.FontWeight.BOLD),
-                ft.Text(f"每题{m['time_limit']}秒 · 每局{m['words_per_game']}词 · {m['play_count_per_day']}次/天 · {m['score_per_game']}分 · 经验{m.get('exp_num',1)} · 得分{m.get('min_score',1)}-{m.get('max_score',3)}",
-                        size=10, color=ft.Colors.GREY_500),
+                ft.Column([
+                    ft.Text(f"每题{m['time_limit']}秒 · 每局{m['words_per_game']}词 · {m['play_count_per_day']}次/天 · {m['score_per_game']}分 · 经验{m.get('exp_num',1)} · 得分{m.get('min_score',1)}-{m.get('max_score',3)}",
+                            size=10, color=ft.Colors.GREY_500),
+                    ft.Text(self._hint_summary(m), size=10, color=ft.Colors.INDIGO_400),
+                ], spacing=1, tight=True),
                 trailing=ft.Icon(ft.Icons.ARROW_FORWARD_IOS, size=14, color=ft.Colors.GREY_400),
                 on_click=lambda e, mode=m: self._edit_mode(mode),
             ))
@@ -217,6 +221,56 @@ class WordsSettingsTab(AdminBaseTab):
         ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=2)
 
     # ==================== english_mode_config CRUD ====================
+    _hint_cols_checked = False
+
+    def _ensure_hint_columns(self):
+        """english_mode_config 缺提示（单词透视卡）配置列时自愈补齐，进程内只尝试一次。"""
+        if WordsSettingsTab._hint_cols_checked:
+            return
+        WordsSettingsTab._hint_cols_checked = True
+        defs = [
+            ("hint_after_wrong", "INTEGER DEFAULT 1"),
+            ("hint_after_sec", "INTEGER DEFAULT 10"),
+            ("hint_per_question", "INTEGER DEFAULT 1"),
+            ("hint_per_round", "INTEGER DEFAULT 3"),
+            ("hint_score_factor", "REAL DEFAULT 0.5"),
+            ("hint_mode", "INTEGER DEFAULT 0"),
+        ]
+        try:
+            cols = {c.get('name') for c in (self.db.fetch_all("PRAGMA table_info(english_mode_config)") or [])}
+        except Exception as e:
+            print(f"[words_settings] hint column check fail: {e}")
+            return
+        for name, ddl in defs:
+            if name in cols:
+                continue
+            try:
+                self.db.execute(f"ALTER TABLE english_mode_config ADD COLUMN {name} {ddl}")
+                print(f"[words_settings] 已补列: {name}")
+            except Exception:
+                pass
+
+    @staticmethod
+    def _hint_summary(m):
+        """列表里展示的提示（透视卡）策略摘要"""
+        try:
+            aw = int(m.get('hint_after_wrong') or 0)
+            sec = int(m.get('hint_after_sec') or 0)
+            pq = int(m.get('hint_per_question') or 0)
+            pr = int(m.get('hint_per_round') or 0)
+            f = float(m.get('hint_score_factor') or 0)
+            hm = int(m.get('hint_mode') or 0)
+        except Exception:
+            return "提示配置读取异常"
+        tips = []
+        if aw > 0:
+            tips.append(f"答错{aw}次")
+        if sec > 0:
+            tips.append(f"停留{sec}秒")
+        cond = f"{'/'.join(tips)}后可用" if tips else "随时可用"
+        shape = "半提示" if hm == 1 else "完整答案"
+        return f"透视卡：{cond} · 每题{pq}次 · 每轮{pr}次 · 积分×{f:g} · {shape}"
+
     def _add_mode(self, e=None):
         self._open_mode_form(None)
 
@@ -237,6 +291,12 @@ class WordsSettingsTab(AdminBaseTab):
             ("每局经验值", "exp_num", mode.get('exp_num', 1) if is_edit else 1, "number"),
             ("最低得分", "min_score", mode.get('min_score', 1) if is_edit else 1, "number"),
             ("最高得分", "max_score", mode.get('max_score', 3) if is_edit else 3, "number"),
+            ("提示·答错几次后可用（0=随时）", "hint_after_wrong", mode.get('hint_after_wrong', 1) if is_edit else 1, "number"),
+            ("提示·停留几秒后可用（0=不限）", "hint_after_sec", mode.get('hint_after_sec', 10) if is_edit else 10, "number"),
+            ("提示·每题次数", "hint_per_question", mode.get('hint_per_question', 1) if is_edit else 1, "number"),
+            ("提示·每轮上限", "hint_per_round", mode.get('hint_per_round', 3) if is_edit else 3, "number"),
+            ("提示·积分系数（0.5=减半）", "hint_score_factor", mode.get('hint_score_factor', 0.5) if is_edit else 0.5, "text"),
+            ("提示形态（0=完整答案 1=半提示）", "hint_mode", mode.get('hint_mode', 0) if is_edit else 0, ["0", "1"]),
         ]
 
         def on_submit(data):
@@ -252,35 +312,52 @@ class WordsSettingsTab(AdminBaseTab):
                     int(data['words_per_game'] or 0),
                     int(data['exp_num'] or 0), int(data['min_score'] or 0), int(data['max_score'] or 0),
                 ]
+                hint_vals = [
+                    int(data['hint_after_wrong'] or 0), int(data['hint_after_sec'] or 0),
+                    int(data['hint_per_question'] or 0), int(data['hint_per_round'] or 0),
+                    float(data['hint_score_factor'] or 0), int(data['hint_mode'] or 0),
+                ]
                 existing = self._safe1("SELECT mode_id FROM english_mode_config WHERE mode_id=?", [mid])
                 if existing:
                     old = self._safe1("SELECT * FROM english_mode_config WHERE mode_id=?", [mid])
                     self.db.execute("""UPDATE english_mode_config SET word_length_min=?, word_length_max=?,
                         weight_levels=?, score_per_game=?, time_limit=?, play_count_per_day=?, words_per_game=?,
-                        exp_num=?, min_score=?, max_score=?
-                        WHERE mode_id=?""", vals + [mid])
+                        exp_num=?, min_score=?, max_score=?,
+                        hint_after_wrong=?, hint_after_sec=?, hint_per_question=?, hint_per_round=?,
+                        hint_score_factor=?, hint_mode=?
+                        WHERE mode_id=?""", vals + hint_vals + [mid])
                     after = dict(zip(['word_length_min','word_length_max','weight_levels','score_per_game',
                                       'time_limit','play_count_per_day','words_per_game',
-                                      'exp_num','min_score','max_score'], vals))
+                                      'exp_num','min_score','max_score',
+                                      'hint_after_wrong','hint_after_sec','hint_per_question',
+                                      'hint_per_round','hint_score_factor','hint_mode'],
+                                     vals + hint_vals))
                     self._log_operation("edit_mode", "english_mode", target_id=mid,
-                                        details=f"每题{data['time_limit']}秒,每局{data['words_per_game']}词,经验{data['exp_num']}",
+                                        details=f"每题{data['time_limit']}秒,每局{data['words_per_game']}词,经验{data['exp_num']},提示系数{data['hint_score_factor']}",
                                         before_state=dict(old) if old else None, after_state=after)
                 else:
                     self.db.execute("""INSERT INTO english_mode_config
-                        (mode_id, word_length_min, word_length_max, weight_levels, score_per_game, time_limit, play_count_per_day, words_per_game, exp_num, min_score, max_score)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?)""", [mid] + vals)
+                        (mode_id, word_length_min, word_length_max, weight_levels, score_per_game, time_limit, play_count_per_day, words_per_game, exp_num, min_score, max_score,
+                         hint_after_wrong, hint_after_sec, hint_per_question, hint_per_round, hint_score_factor, hint_mode)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", [mid] + vals + hint_vals)
                     after = dict(zip(['word_length_min','word_length_max','weight_levels','score_per_game',
                                       'time_limit','play_count_per_day','words_per_game',
-                                      'exp_num','min_score','max_score'], vals))
+                                      'exp_num','min_score','max_score',
+                                      'hint_after_wrong','hint_after_sec','hint_per_question',
+                                      'hint_per_round','hint_score_factor','hint_mode'],
+                                     vals + hint_vals))
                     self._log_operation("add_mode", "english_mode", target_id=mid,
-                                        details=f"每题{data['time_limit']}秒,每局{data['words_per_game']}词,经验{data['exp_num']}",
+                                        details=f"每题{data['time_limit']}秒,每局{data['words_per_game']}词,经验{data['exp_num']},提示系数{data['hint_score_factor']}",
                                         after_state=after)
                 self.snack("已保存")
                 self.page.run_task(self._load)
             except Exception as ex:
                 self.snack(f"保存失败: {ex}")
 
-        self.form_dialog("编辑模式" if is_edit else "新增模式", fields, on_submit)
+        # 17 个字段，限制内容区高度，保证在手机/小屏上可滚动且保存按钮始终可见
+        page_h = int(getattr(self.page, 'height', 800) or 800)
+        self.form_dialog("编辑模式" if is_edit else "新增模式", fields, on_submit,
+                         content_height=max(240, min(560, page_h - 260)))
 
     # ==================== practice_control CRUD（级联下拉） ====================
     def _add_range(self, e=None):
