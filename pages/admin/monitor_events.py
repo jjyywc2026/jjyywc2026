@@ -4,26 +4,44 @@ import asyncio
 import datetime
 from .base import AdminBaseTab
 
-# 事件类型元数据：颜色、图标、中文名
+# 事件类型元数据：严格按监控端实际写入的类型，颜色遵循告警级别约定
+# 红：service_launch_degraded / service_launch_failed / config_error / stall_restart / crash /
+#     shutdown_failed / service_start_type_changed
+# 灰：exit_timed / exit_remote / restart_remote / resume / system_logoff
+# 黄：warning_notice / warning_restore / warning_reset / set_warning
 EVENT_META = {
-    'service_start': {'name': '服务启动', 'color': '#43A047', 'icon': ft.Icons.PLAY_ARROW},
-    'service_stop':  {'name': '服务停止', 'color': '#757575', 'icon': ft.Icons.STOP},
-    'start':         {'name': '启动',   'color': '#43A047', 'icon': ft.Icons.PLAY_ARROW},
-    'stop':          {'name': '停止',   'color': '#757575', 'icon': ft.Icons.STOP},
-    'restart':       {'name': '重启',   'color': '#1565C0', 'icon': ft.Icons.RESTART_ALT},
-    'crash':         {'name': '崩溃',   'color': '#E53935', 'icon': ft.Icons.ERROR},
-    'warning':       {'name': '警告',   'color': '#FB8C00', 'icon': ft.Icons.WARNING},
-    'exit':          {'name': '退出',   'color': '#6D4C41', 'icon': ft.Icons.EXIT_TO_APP},
-    'exit_timed':    {'name': '定时退出', 'color': '#E65100', 'icon': ft.Icons.TIMER_OFF},
-    'pause':         {'name': '暂停',   'color': '#78909C', 'icon': ft.Icons.PAUSE},
-    'resume':        {'name': '恢复',   'color': '#00897B', 'icon': ft.Icons.PLAY_CIRCLE},
-    'shutdown':      {'name': '关机',   'color': '#455A64', 'icon': ft.Icons.POWER_SETTINGS_NEW},
-    'lock':          {'name': '锁屏',   'color': '#5C6BC0', 'icon': ft.Icons.LOCK},
-    'idle':          {'name': '空闲',   'color': '#78909C', 'icon': ft.Icons.HOURGLASS_EMPTY},
-    'active':        {'name': '活跃',   'color': '#00897B', 'icon': ft.Icons.DIRECTIONS_RUN},
-    'login':         {'name': '登录',   'color': '#8E24AA', 'icon': ft.Icons.LOGIN},
-    'logout':        {'name': '登出',   'color': '#AD1457', 'icon': ft.Icons.LOGOUT},
-    'unknown':       {'name': '未知',   'color': '#9E9E9E', 'icon': ft.Icons.HELP_OUTLINE},
+    # === 服务生命周期（watchdog_service.py 写） ===
+    'service_start': {'name': '服务宿主启动', 'color': '#43A047', 'icon': ft.Icons.PLAY_ARROW},
+    'monitor_process_start': {'name': '监控进程启动', 'color': '#5C6BC0', 'icon': ft.Icons.PLAY_ARROW},
+    'service_launch_degraded': {'name': '启动降级（Session0）', 'color': '#D32F2F', 'icon': ft.Icons.WARNING},
+    'service_launch_failed': {'name': '监控启动失败', 'color': '#D32F2F', 'icon': ft.Icons.ERROR},
+    'stall_restart': {'name': '卡死重启', 'color': '#D32F2F', 'icon': ft.Icons.AUTORENEW},
+    'crash': {'name': '异常退出（崩溃）', 'color': '#D32F2F', 'icon': ft.Icons.ERROR},
+    'exit_timed': {'name': '定时退出', 'color': '#757575', 'icon': ft.Icons.TIMER_OFF},
+    'exit_admin': {'name': '永久退出', 'color': '#757575', 'icon': ft.Icons.EXIT_TO_APP},
+    'config_error': {'name': '配置错误（退出码2）', 'color': '#D32F2F', 'icon': ft.Icons.SETTINGS},
+    'exit_remote': {'name': '远程永久退出', 'color': '#757575', 'icon': ft.Icons.EXIT_TO_APP},
+    'restart_remote': {'name': '远程重启', 'color': '#757575', 'icon': ft.Icons.RESTART_ALT},
+    'resume': {'name': '恢复监控', 'color': '#757575', 'icon': ft.Icons.PLAY_CIRCLE},
+    'system_logoff': {'name': '系统注销/关机', 'color': '#757575', 'icon': ft.Icons.LOGOUT},
+    'service_start_type_changed': {'name': '启动类型被改', 'color': '#D32F2F', 'icon': ft.Icons.SETTINGS},
+    'test_event': {'name': '测试事件', 'color': '#9E9E9E', 'icon': ft.Icons.BUG_REPORT},
+    # === 监控进程 / 学习行为（sever_check.py 写） ===
+    'user_login': {'name': '学生登录', 'color': '#8E24AA', 'icon': ft.Icons.LOGIN},
+    'user_logout': {'name': '学生退出', 'color': '#AD1457', 'icon': ft.Icons.LOGOUT},
+    'warning_notice': {'name': '警告提醒', 'color': '#F9A825', 'icon': ft.Icons.NOTIFICATIONS_ACTIVE},
+    'warning_restore': {'name': '警告次数恢复', 'color': '#F9A825', 'icon': ft.Icons.AUTORENEW},
+    'shutdown_trigger': {'name': '触发关机', 'color': '#37474F', 'icon': ft.Icons.POWER_SETTINGS_NEW},
+    'countdown_shutdown_trigger': {'name': '倒计时关机', 'color': '#37474F', 'icon': ft.Icons.TIMER},
+    'shutdown_failed': {'name': '关机失败', 'color': '#D32F2F', 'icon': ft.Icons.ERROR},
+    'shutdown_remote': {'name': '远程关机', 'color': '#546E7A', 'icon': ft.Icons.POWER_SETTINGS_NEW},
+    'lock_remote': {'name': '远程锁屏', 'color': '#5C6BC0', 'icon': ft.Icons.LOCK},
+    'pause_remote': {'name': '远程暂停', 'color': '#78909C', 'icon': ft.Icons.PAUSE},
+    'resume_remote': {'name': '远程恢复', 'color': '#00897B', 'icon': ft.Icons.PLAY_CIRCLE},
+    'set_warning': {'name': '设置警告次数', 'color': '#F9A825', 'icon': ft.Icons.NOTIFICATIONS_ACTIVE},
+    'warning_reset': {'name': '警告次数已重置', 'color': '#F9A825', 'icon': ft.Icons.AUTORENEW},
+    'local_exit': {'name': '本地解除限制退出', 'color': '#6D4C41', 'icon': ft.Icons.EXIT_TO_APP},
+    'unknown': {'name': '未知事件', 'color': '#9E9E9E', 'icon': ft.Icons.HELP_OUTLINE},
 }
 
 
@@ -37,6 +55,7 @@ class MonitorEventsTab(AdminBaseTab):
         self._loading_ring = None
         self._all_events = []
         self._filter_type = 'all'
+        self._count_text = None
 
     def build(self):
         self._list_view = ft.ListView(spacing=4, expand=True)
@@ -50,10 +69,12 @@ class MonitorEventsTab(AdminBaseTab):
     async def _render(self):
         await asyncio.sleep(0.02)
 
-        # 事件类型筛选下拉
+        # 事件类型筛选下拉（test_event 是历史联调数据，不展示）
         type_opts = [ft.dropdown.Option(key="all", text="全部类型")]
         for et, meta in EVENT_META.items():
-            type_opts.append(ft.dropdown.Option(key=et, text=f"{meta['name']}({et})"))
+            if et == 'test_event':
+                continue
+            type_opts.append(ft.dropdown.Option(key=et, text=meta['name']))
         self._type_dropdown = ft.Dropdown(
             value=self._filter_type,
             options=type_opts,
@@ -62,11 +83,13 @@ class MonitorEventsTab(AdminBaseTab):
             on_change=self._on_filter_change,
             expand=True,
         )
+        self._count_text = ft.Text("", size=9, color='#90A4AE')
 
         filter_row = ft.Row([
             ft.Icon(ft.Icons.FILTER_LIST, size=16, color='#78909C'),
             self._type_dropdown,
             self._loading_ring,
+            self._count_text,
         ], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)
 
         self._content.controls = [filter_row, self._list_view]
@@ -88,7 +111,8 @@ class MonitorEventsTab(AdminBaseTab):
         def _query():
             try:
                 rows = self.db.fetch_all(
-                    "SELECT * FROM monitor_events ORDER BY id DESC LIMIT 200")
+                    "SELECT * FROM monitor_events WHERE event_type <> 'test_event' "
+                    "ORDER BY created_at DESC LIMIT 200")
                 return rows, None
             except Exception as e:
                 return None, str(e)
@@ -110,7 +134,8 @@ class MonitorEventsTab(AdminBaseTab):
 
     def _render_list(self):
         tiles = []
-        filtered = self._all_events
+        # test_event 只用于历史联调，业务上不产生，统一隐藏
+        filtered = [e for e in self._all_events if e.get('event_type') != 'test_event']
         if self._filter_type != 'all':
             filtered = [e for e in filtered if e.get('event_type', '') == self._filter_type]
 
@@ -118,7 +143,10 @@ class MonitorEventsTab(AdminBaseTab):
             tiles.append(self._event_card(e))
 
         if not tiles:
-            tiles.append(self._empty("暂无监控事件记录\n桌面端 watchdog 运行后自动上报"))
+            tiles.append(self._empty("无记录\n桌面端 watchdog 运行后自动上报"))
+
+        if self._count_text is not None:
+            self._count_text.value = f"显示 {len(filtered)} 条（取自最近 200 条）"
 
         self._list_view.controls = tiles
         try:
@@ -181,7 +209,7 @@ class MonitorEventsTab(AdminBaseTab):
                 # === 机器信息行 ===
                 ft.Row([
                     self._mini_item(ft.Icons.COMPUTER, '主机', hostname, '#1565C0'),
-                    self._mini_item(ft.Icons.PERSON, '用户', f"ID:{uid}" if uid > 0 else '未登录', '#7B1FA2'),
+                    self._mini_item(ft.Icons.PERSON, '用户', self._user_label(event_type, uid), '#7B1FA2'),
                     self._mini_item(ft.Icons.LOCATION_ON, 'IP', ip, '#00838F'),
                 ], spacing=4),
                 # === 运行指标行 ===
@@ -193,7 +221,9 @@ class MonitorEventsTab(AdminBaseTab):
                 # === 其他信息行 ===
                 ft.Row([
                     self._mini_item(ft.Icons.CODE, '退出码', exit_str, exit_color),
-                    self._mini_item(ft.Icons.WARNING, '警告', f"{warning_count}次", '#E65100' if warning_count > 0 else '#9E9E9E'),
+                    *([self._mini_item(ft.Icons.NOTIFICATIONS_ACTIVE, '剩余警告', f"{warning_count}次",
+                                       '#F9A825' if warning_count else '#9E9E9E')]
+                      if event_type in ('warning_notice', 'warning_restore') else []),
                     self._mini_item(ft.Icons.BUILD, '版本', version, '#757575'),
                 ], spacing=4),
                 # === 底部：机器ID ===
@@ -212,6 +242,21 @@ class MonitorEventsTab(AdminBaseTab):
             ink=True,
         )
         return card
+
+    @staticmethod
+    def _user_label(event_type, uid):
+        """current_user_id 的展示：warning_reset 表示重置范围，其它表示当前学生。"""
+        try:
+            uid = int(uid)
+        except (TypeError, ValueError):
+            return '未知'
+        if event_type == 'warning_reset':
+            if uid == -1:
+                return '范围: 整机'
+            if uid == 0:
+                return '范围: 未登录桶'
+            return f'范围: uid={uid}'
+        return f"ID:{uid}" if uid > 0 else '未登录'
 
     def _mini_item(self, icon, label, value, color):
         """迷你信息项：图标+标签+值（三列布局用）"""
@@ -232,16 +277,17 @@ class MonitorEventsTab(AdminBaseTab):
 
         rows = [
             ('事件ID', str(eid)),
-            ('事件类型', f"{meta['name']} ({event_type})"),
+            ('事件类型', meta['name']),
             ('消息内容', e.get('message', '') or '(无)'),
             ('退出码', str(e.get('exit_code')) if e.get('exit_code') is not None else '-'),
             ('发生时间', str(e.get('created_at', ''))[:19] or '未知'),
             ('主机名', e.get('hostname', '') or '未知'),
-            ('当前用户ID', str(e.get('current_user_id', 0) or 0)),
+            ('当前用户', self._user_label(event_type, e.get('current_user_id', 0))),
             ('开机时长', self._fmt_duration(e.get('uptime_seconds', 0) or 0)),
             ('重启次数', f"{e.get('restart_count', 0) or 0}次"),
             ('持续时长', self._fmt_duration(e.get('duration_seconds', 0) or 0)),
-            ('警告次数', f"{e.get('warning_count', 0) or 0}次"),
+            *([('剩余警告次数', f"{e.get('warning_count', 0) or 0}次")]
+              if event_type in ('warning_notice', 'warning_restore') else []),
             ('IP地址', e.get('ip_address', '') or '未知'),
             ('版本', e.get('version', '') or '未知'),
             ('机器ID', e.get('machine_id', '') or '未知'),

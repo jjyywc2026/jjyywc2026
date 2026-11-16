@@ -3,6 +3,7 @@ import flet as ft
 import asyncio
 import datetime
 from .base import AdminBaseTab
+from .warning_reset import warn_stats
 
 STATUS_META = {
     'active':       {'name': '使用中', 'color': '#43A047', 'icon': ft.Icons.COMPUTER, 'interval': 15},
@@ -177,11 +178,49 @@ class MachineStatusTab(AdminBaseTab):
                                 user_info[uid]['_session_last_heartbeat'] = sr.get('last_heartbeat')
                     except Exception:
                         pass  # user_sessions 表不存在时忽略
-                return rows, user_info, machine_sessions, None
+                # 今日警告数据（按 APP 规格）：
+                # 1) warning_reset 只认当天，范围 current_user_id IN (-1, uid)，不加 machine_id
+                # 2) warning_notice 只按 uid 统计；累计 = created_at >= 今天0点 且严格大于基线
+                # 3) 剩余次数取最近一条 warning_notice / warning_restore 的 warning_count
+                today = datetime.datetime.now().strftime("%Y-%m-%d")
+                today0 = today + " 00:00:00"
+                warn_resets, warn_notices, reset_machines, warn_latest = [], [], set(), {}
+                warn_ok = True
+                try:
+                    reset_rows = self.db.fetch_all(
+                        "SELECT machine_id, current_user_id, created_at FROM monitor_events "
+                        "WHERE event_type='warning_reset'") or []
+                    for rr in reset_rows:
+                        if rr.get('machine_id'):
+                            reset_machines.add(rr['machine_id'])
+                        if str(rr.get('created_at', ''))[:10] == today:
+                            warn_resets.append(rr)
+                    warn_notices = self.db.fetch_all(
+                        "SELECT current_user_id, created_at, warning_count FROM monitor_events "
+                        "WHERE event_type='warning_notice' AND substr(created_at,1,10)=?",
+                        [today]) or []
+                    latest_rows = self.db.fetch_all(
+                        "SELECT current_user_id, warning_count FROM ("
+                        "  SELECT current_user_id, warning_count,"
+                        "         ROW_NUMBER() OVER (PARTITION BY current_user_id ORDER BY created_at DESC) AS rn"
+                        "  FROM monitor_events"
+                        "  WHERE event_type IN ('warning_notice','warning_restore')"
+                        ") WHERE rn=1") or []
+                    for lr in latest_rows:
+                        try:
+                            u = int(lr.get('current_user_id') or 0)
+                            warn_latest[u] = int(lr.get('warning_count') or 0)
+                        except (TypeError, ValueError):
+                            continue
+                except Exception:
+                    warn_ok = False
+                return (rows, user_info, machine_sessions, warn_resets, warn_notices,
+                        reset_machines, warn_latest, warn_ok, None)
             except Exception as e:
-                return None, {}, {}, str(e)
+                return None, {}, {}, [], [], set(), {}, False, str(e)
 
-        rows, user_info, machine_sessions, err = await asyncio.to_thread(_query)
+        (rows, user_info, machine_sessions, warn_resets, warn_notices,
+         reset_machines, warn_latest, warn_ok, err) = await asyncio.to_thread(_query)
         self._loading_ring.visible = False
         try:
             if self._loading_ring.page is not None:
@@ -300,6 +339,18 @@ class MachineStatusTab(AdminBaseTab):
                 login_color = '#FB8C00'
                 login_icon = ft.Icons.COMPUTER
 
+            # === 今日警告计数（跟 reset_warning 基线走） ===
+            # 起点 = 当天、影响该 uid（-1 或 uid）的最近一条 warning_reset.created_at
+            today0_str = now.strftime("%Y-%m-%d 00:00:00")
+            warn_count, warn_base = warn_stats(uid, warn_resets, warn_notices, today0_str)
+            warn_left = warn_latest.get(int(uid or 0)) if warn_ok else None
+            if not warn_ok:
+                warn_base_text = "无记录"
+            elif warn_base:
+                warn_base_text = f"{warn_base[11:19]}（已重置）"
+            else:
+                warn_base_text = "00:00:00（今日未重置）"
+
             # 电量颜色
             if battery <= 20:
                 bat_color = '#E53935'
@@ -378,6 +429,18 @@ class MachineStatusTab(AdminBaseTab):
                                     ], spacing=3),
                                     padding=ft.padding.symmetric(horizontal=5, vertical=1),
                                     bgcolor=ft.Colors.with_opacity(0.08, online_color), border_radius=8),
+                                # 今日已重置时，标题旁直接标出计数起点
+                                *([ft.Container(width=4),
+                                   ft.Container(
+                                       content=ft.Row([
+                                           ft.Icon(ft.Icons.AUTORENEW, size=8, color='#EF6C00'),
+                                           ft.Text(f"起点 {warn_base[11:16]}", size=8, color='#EF6C00',
+                                                   weight=ft.FontWeight.W_600),
+                                       ], spacing=2),
+                                       padding=ft.padding.symmetric(horizontal=4, vertical=1),
+                                       bgcolor=ft.Colors.with_opacity(0.10, '#EF6C00'),
+                                       border_radius=8)]
+                                  if warn_base else []),
                             ], spacing=0),
                         ], spacing=1, tight=True),
                         ft.Container(expand=True),
@@ -403,6 +466,20 @@ class MachineStatusTab(AdminBaseTab):
                         ft.Container(width=6),
                         ft.Icon(ft.Icons.LOCATION_ON, size=12, color='#78909C'),
                         ft.Text(ip, size=11, color='#455A64'),
+                        ft.Container(expand=True),
+                        ft.Container(
+                            content=ft.Row([
+                                ft.Icon(ft.Icons.NOTIFICATIONS_ACTIVE, size=10,
+                                        color='#EF6C00' if (warn_ok and warn_count) else '#9E9E9E'),
+                                ft.Text(f"今日警告 {warn_count}" if warn_ok else "今日警告 无记录", size=9,
+                                        color='#EF6C00' if (warn_ok and warn_count) else '#9E9E9E',
+                                        weight=ft.FontWeight.W_700),
+                            ], spacing=2),
+                            tooltip="按 warning_notice 逐条统计（current_user_id 口径，监控端不按机器过滤）："
+                                    "起点之后（严格大于基线）的警告条数",
+                            padding=ft.padding.symmetric(horizontal=5, vertical=1),
+                            bgcolor=ft.Colors.with_opacity(0.10, '#EF6C00' if (warn_ok and warn_count) else '#9E9E9E'),
+                            border_radius=8),
                     ], spacing=3, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                     # === 系统指标条 ===
                     ft.Row([
@@ -479,6 +556,33 @@ class MachineStatusTab(AdminBaseTab):
                                 ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                                 padding=ft.padding.symmetric(horizontal=6, vertical=4),
                                 bgcolor=ft.Colors.with_opacity(0.02, '#000000'), border_radius=6),
+                            # === 计数起点（重置后从这里重新计数） ===
+                            ft.Container(
+                                content=ft.Row([
+                                    ft.Container(
+                                        content=ft.Icon(ft.Icons.AUTORENEW, size=14, color=ft.Colors.WHITE),
+                                        width=26, height=26, border_radius=13,
+                                        bgcolor='#FB8C00' if warn_base else '#78909C',
+                                        alignment=ft.alignment.center),
+                                    ft.Text("计数起点", size=10, color='#78909C',
+                                            weight=ft.FontWeight.W_500, width=58),
+                                    ft.Container(width=1, height=16, bgcolor=ft.Colors.GREY_300),
+                                    ft.Text(warn_base_text,
+                                        size=12, color='#263238', weight=ft.FontWeight.W_700),
+                                    ft.Container(expand=True),
+                                    *([ft.Container(
+                                        content=ft.Row([
+                                            ft.Icon(ft.Icons.NOTIFICATIONS_ACTIVE, size=9, color='#F9A825'),
+                                            ft.Text(f"剩余 {warn_left}", size=9, color='#F9A825',
+                                                    weight=ft.FontWeight.W_700),
+                                        ], spacing=2),
+                                        tooltip="最近一条 warning_notice / warning_restore 里的 warning_count，不用 15 减累计算",
+                                        padding=ft.padding.symmetric(horizontal=5, vertical=1),
+                                        bgcolor=ft.Colors.with_opacity(0.10, '#F9A825'),
+                                        border_radius=6)] if warn_left is not None else []),
+                                ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                                padding=ft.padding.symmetric(horizontal=6, vertical=4),
+                                border_radius=6),
                         ], spacing=3, tight=True),
                         padding=ft.padding.symmetric(horizontal=8, vertical=8),
                         bgcolor=ft.Colors.with_opacity(0.02, '#1565C0'),
