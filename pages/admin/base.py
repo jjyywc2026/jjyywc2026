@@ -81,8 +81,11 @@ class AdminBaseTab:
                   str(target_name)[:100], str(details)[:500], before_json, after_json, now]
 
         async def _do_log():
+            import asyncio
             try:
-                self.db.execute(
+                # 云端一次 INSERT 也是一次网络往返，放在事件循环里会卡住界面
+                await asyncio.to_thread(
+                    self.db.execute,
                     "INSERT INTO admin_operation_logs (admin_id, admin_name, operation_type, target_type, target_id, target_name, details, before_state, after_state, operation_time) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     params)
             except Exception as e:
@@ -381,10 +384,13 @@ class AdminBaseTab:
         self.confirm_dialog(title, content, on_confirm)
 
     def form_dialog(self, title, fields, on_submit, submit_text="保存",
-                    need_confirm=True, confirm_msg="确定要保存修改吗？", content_height=None):
+                    need_confirm=True, confirm_msg="确定要保存修改吗？", content_height=None,
+                    success_msg=None):
         """通用表单对话框。fields = [(label, key, initial_value, type), ...]
         type: 'text'|'number'|'dropdown'(options) | 'textarea'
         need_confirm: 保存前是否二次确认（默认True）
+        success_msg: 保存成功后的统一提示；默认 None 表示由 on_submit 自己提示，
+                     避免“校验没通过也弹保存成功”。
         保存时自动显示加载动画，异步执行不阻塞UI。"""
         refs = {}
         controls = []
@@ -428,7 +434,10 @@ class AdminBaseTab:
                     try:
                         await asyncio.to_thread(on_submit, data)
                         self._close_dialog(loading)
-                        self.snack("保存成功")
+                        # 默认不发“保存成功”：on_submit 校验失败时只是 return，
+                        # 外层若无条件提示成功，会把“没保存”说成“已保存”。
+                        if success_msg:
+                            self.snack(success_msg)
                     except Exception as ex:
                         self._close_dialog(loading)
                         self.snack(f"保存失败: {ex}")

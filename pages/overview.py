@@ -2,7 +2,8 @@
 import flet as ft
 import asyncio
 import time
-from pages.word_scoring import compute_all_scores
+import datetime
+from pages.word_scoring import load_user_tiers, is_mastered
 
 class OverviewPage:
     def __init__(self, page: ft.Page, user_data: dict, selected_user_id, selected_grade):
@@ -97,7 +98,11 @@ class OverviewPage:
             'mastery_rate': 0, 'avg_duration': 0, 'clue_dependency': 0,
             'avg_mastery_score': 0, 'daily_avg': 0,
             'best_grade': '无数据', 'worst_grade': '无数据',
-            'unmastered': 0,
+            'unmastered': 0, 'avg_accuracy': 0,
+            'status_mastered': 0, 'status_expert': 0, 'status_learning': 0,
+            'status_review': 0, 'status_unmastered': 0,
+            'active_days': 0, 'longest_streak': 0,
+            'use_daily': True,
         }
 
     def _query_overview(self, uid, grade):
@@ -127,17 +132,21 @@ class OverviewPage:
             row = self.db.fetch_one("SELECT COUNT(*) as cnt FROM words")
             d['word_total'] = int(row['cnt']) if row else 0
 
-        # ---- 评分算法：只计算一次，全量单词评分 ----
-        all_scores = compute_all_scores(self.db, uid)
+        # ---- 五档：直接读学生端最新算法写入的 user_words，不再重算 ----
+        all_tiers = load_user_tiers(self.db, uid)
         if grade_word_ids is not None:
-            scores = {wid: s for wid, s in all_scores.items() if wid in grade_word_ids}
+            tiers = {wid: s for wid, s in all_tiers.items() if wid in grade_word_ids}
         else:
-            scores = all_scores
+            tiers = all_tiers
 
-        total_learned = len(scores)
-        mastered = sum(1 for _, st in scores.values() if st == 'mastered')
+        total_learned = len(tiers)
+        status_counts = {k: 0 for k in ('expert', 'mastered', 'learning', 'review', 'unmastered')}
+        for _, status in tiers.values():
+            status_counts[status] = status_counts.get(status, 0) + 1
+        # 掌握率口径 = 已精通 + 已掌握（与桌面看板一致）
+        mastered = sum(v for k, v in status_counts.items() if is_mastered(k))
         unmastered = total_learned - mastered
-        avg_score = sum(s for s, _ in scores.values()) / total_learned if total_learned else 0
+        avg_score = (sum(s for s, _ in tiers.values()) / total_learned) if total_learned else 0
 
         d['total_learned'] = total_learned
         d['unlearned'] = max(0, d['word_total'] - total_learned)
@@ -145,83 +154,188 @@ class OverviewPage:
         d['unmastered'] = unmastered
         d['mastery_rate'] = (mastered / total_learned * 100) if total_learned else 0
         d['avg_mastery_score'] = avg_score
+        d['status_expert'] = status_counts['expert']
+        d['status_mastered'] = status_counts['mastered']
+        d['status_learning'] = status_counts['learning']
+        d['status_review'] = status_counts['review']
+        d['status_unmastered'] = status_counts['unmastered']
 
-        # ---- 答题记录统计 ----
-        if grade_word_ids is not None:
-            if not grade_word_ids:
-                # 该年级无单词，所有答题统计为0
-                d['total_attempts'] = 0
-                d['total_hours'] = 0
-                d['avg_duration'] = 0
-                d['clue_dependency'] = 0
-                d['daily_avg'] = 0
-            else:
-                ph = ','.join(['?'] * len(grade_word_ids))
-                where = f"WHERE user_id=? AND word_id IN ({ph})"
-                params = [uid] + list(grade_word_ids)
-                ans_row = self.db.fetch_one(
-                    f"SELECT COUNT(*) as cnt, COALESCE(SUM(duration),0) as dur, "
-                    f"COALESCE(SUM(used_clue),0) as clues, MAX(answer_time) as last_answer "
-                    f"FROM words_answer_records {where}",
-                    params
-                )
-                if ans_row:
-                    d['total_attempts'] = int(ans_row['cnt'] or 0)
-                    d['total_hours'] = float(ans_row['dur'] or 0) / 3600.0
-                    d['avg_duration'] = (float(ans_row['dur'] or 0) / int(ans_row['cnt'] or 1)) if ans_row['cnt'] else 0
-                    d['clue_dependency'] = (float(ans_row['clues'] or 0) / int(ans_row['cnt'] or 1)) if ans_row['cnt'] else 0
-                    d['last_answer'] = str(ans_row['last_answer'] or '')[:10]
-                # 日均学习（最近30天）
-                active_row = self.db.fetch_one(
-                    f"SELECT COUNT(DISTINCT DATE(answer_time)) as days FROM words_answer_records "
-                    f"{where} AND answer_time >= DATE('now','-30 days')",
-                    params
-                )
-                active_days = int(active_row['days'] or 0) if active_row else 0
-                if active_days > 0:
-                    recent_row = self.db.fetch_one(
-                        f"SELECT COUNT(DISTINCT word_id) as cnt FROM words_answer_records "
-                        f"{where} AND answer_time >= DATE('now','-30 days')",
-                        params
-                    )
-                    recent_cnt = int(recent_row['cnt'] or 0) if recent_row else 0
-                    d['daily_avg'] = recent_cnt / active_days
-                else:
-                    d['daily_avg'] = 0
-        else:
+        # ---- 一致性自检：日聚合表缺数/落后时，统计回退作答表 ----
+        use_daily = True
+        try:
+            daily_row = self.db.fetch_one(
+                "SELECT COALESCE(SUM(attempts),0) as attempts, MAX(day) as last_day "
+                "FROM user_word_daily WHERE user_id=?",
+                [uid]
+            )
+            record_row = self.db.fetch_one(
+                "SELECT COUNT(*) as cnt, MAX(substr(answer_time,1,10)) as last_day "
+                "FROM words_answer_records WHERE user_id=?",
+                [uid]
+            )
+            daily_total = int(daily_row['attempts'] or 0) if daily_row else 0
+            record_total = int(record_row['cnt'] or 0) if record_row else 0
+            daily_last = str(daily_row['last_day'] or '') if daily_row else ''
+            record_last = str(record_row['last_day'] or '') if record_row else ''
+            # attempts 记的是提交次数（重试累加），作答表记的是题数，
+            # 正常就 attempts >= 题数；要求相等会让正常用户恒回退，白扫 17 万行。
+            use_daily = (daily_total >= record_total and daily_last >= record_last)
+            if not use_daily:
+                print(f"[overview] 日聚合缺数 user={uid}: "
+                      f"daily={daily_total}/{daily_last}, records={record_total}/{record_last}，回退作答表")
+        except Exception as e:
+            use_daily = False
+            print(f"[overview] 日聚合自检失败，回退作答表: {e}")
+        d['use_daily'] = use_daily
+
+        # ---- 答题记录：时长/透视卡/正确率必须走原始作答表 ----
+        if grade_word_ids is None:
             where = "WHERE user_id=?"
             params = [uid]
+        elif not grade_word_ids:
+            where = None
+            params = []
+            d['total_attempts'] = 0
+            d['total_hours'] = 0
+            d['avg_duration'] = 0
+            d['clue_dependency'] = 0
+            d['avg_accuracy'] = 0
+            d['active_days'] = 0
+            d['longest_streak'] = 0
+            d['daily_avg'] = 0
+        else:
+            ph = ','.join(['?'] * len(grade_word_ids))
+            where = f"WHERE user_id=? AND word_id IN ({ph})"
+            params = [uid] + list(grade_word_ids)
+
+        if where:
             ans_row = self.db.fetch_one(
                 f"SELECT COUNT(*) as cnt, COALESCE(SUM(duration),0) as dur, "
-                f"COALESCE(SUM(used_clue),0) as clues, MAX(answer_time) as last_answer "
+                f"COALESCE(SUM(used_clue),0) as clues, "
+                f"COALESCE(SUM(CASE WHEN is_correct=1 THEN 1 ELSE 0 END),0) as correct, "
+                f"MAX(answer_time) as last_answer "
                 f"FROM words_answer_records {where}",
                 params
             )
+            attempts_records = 0
             if ans_row:
-                d['total_attempts'] = int(ans_row['cnt'] or 0)
+                attempts_records = int(ans_row['cnt'] or 0)
                 d['total_hours'] = float(ans_row['dur'] or 0) / 3600.0
-                d['avg_duration'] = (float(ans_row['dur'] or 0) / int(ans_row['cnt'] or 1)) if ans_row['cnt'] else 0
-                d['clue_dependency'] = (float(ans_row['clues'] or 0) / int(ans_row['cnt'] or 1)) if ans_row['cnt'] else 0
-                d['last_answer'] = str(ans_row['last_answer'] or '')[:10]
-            # 日均学习（最近30天）
-            active_row = self.db.fetch_one(
-                f"SELECT COUNT(DISTINCT DATE(answer_time)) as days FROM words_answer_records "
-                f"{where} AND answer_time >= DATE('now','-30 days')",
-                params
-            )
-            active_days = int(active_row['days'] or 0) if active_row else 0
-            if active_days > 0:
-                recent_row = self.db.fetch_one(
-                    f"SELECT COUNT(DISTINCT word_id) as cnt FROM words_answer_records "
-                    f"{where} AND answer_time >= DATE('now','-30 days')",
+                d['avg_duration'] = (float(ans_row['dur'] or 0) / attempts_records) if attempts_records else 0
+                d['clue_dependency'] = (float(ans_row['clues'] or 0) / attempts_records) if attempts_records else 0
+                d['avg_accuracy'] = (float(ans_row['correct'] or 0) / attempts_records) if attempts_records else 0
+                d['last_answer'] = str(ans_row['last_answer'] or '')
+                # 用户级最后作答时间优先读 user_stats（年级筛选时它不分年级，仍用作答表）
+                if grade_word_ids is None:
+                    try:
+                        stat_row = self.db.fetch_one(
+                            "SELECT last_answer_at FROM user_stats WHERE user_id=?",
+                            [uid]
+                        )
+                        if stat_row and stat_row['last_answer_at']:
+                            d['last_answer'] = str(stat_row['last_answer_at'])
+                    except Exception as e:
+                        print(f"[overview] user_stats 读取失败，回退作答表: {e}")
+
+            # 答题次数优先用日聚合（已通过一致性自检）
+            if use_daily:
+                try:
+                    daily_attempts_row = self.db.fetch_one(
+                        f"SELECT COALESCE(SUM(attempts),0) as attempts "
+                        f"FROM user_word_daily {where}",
+                        params
+                    )
+                    d['total_attempts'] = int(daily_attempts_row['attempts'] or 0) if daily_attempts_row else 0
+                except Exception as e:
+                    print(f"[overview] 日聚合答题次数读取失败，回退作答表: {e}")
+                    d['total_attempts'] = attempts_records
+            else:
+                d['total_attempts'] = attempts_records
+
+            # 近30天：学习日/涉及单词数
+            today = datetime.date.today()
+            start_day = (today - datetime.timedelta(days=29)).isoformat()
+            end_day = today.isoformat()
+            day_set = set()
+            if use_daily:
+                try:
+                    if grade_word_ids is None:
+                        day_rows = self.db.fetch_all(
+                            "SELECT day FROM user_study_days "
+                            "WHERE user_id=? AND day>=? AND day<=?",
+                            [uid, start_day, end_day]
+                        )
+                    else:
+                        day_rows = self.db.fetch_all(
+                            f"SELECT DISTINCT day FROM user_word_daily {where} "
+                            f"AND day>=? AND day<=?",
+                            params + [start_day, end_day]
+                        )
+                    day_set = {str(r['day'])[:10] for r in (day_rows or []) if r['day']}
+                except Exception as e:
+                    print(f"[overview] 学习日读取失败，回退作答表: {e}")
+                    use_daily_for_days = False
+                else:
+                    use_daily_for_days = True
+            else:
+                use_daily_for_days = False
+
+            if not use_daily_for_days:
+                day_rows = self.db.fetch_all(
+                    f"SELECT DISTINCT substr(answer_time,1,10) as day "
+                    f"FROM words_answer_records {where} "
+                    f"AND answer_time>=?",
+                    params + [start_day + ' 00:00:00']
+                )
+                day_set = {str(r['day'])[:10] for r in (day_rows or []) if r['day']}
+
+            d['active_days'] = len(day_set)
+
+            # 最长连续必须看全历史，不能只取近30天（否则最长会被人为截到30）
+            streak_set = set()
+            streak_from_daily = use_daily
+            if use_daily:
+                try:
+                    if grade_word_ids is None:
+                        streak_rows = self.db.fetch_all(
+                            "SELECT day FROM user_study_days WHERE user_id=?",
+                            [uid]
+                        )
+                    else:
+                        streak_rows = self.db.fetch_all(
+                            f"SELECT DISTINCT day FROM user_word_daily {where}",
+                            params
+                        )
+                    streak_set = {str(r['day'])[:10] for r in (streak_rows or []) if r['day']}
+                except Exception as e:
+                    print(f"[overview] 最长连续读取失败，回退作答表: {e}")
+                    streak_from_daily = False
+            if not streak_from_daily:
+                streak_rows = self.db.fetch_all(
+                    f"SELECT DISTINCT substr(answer_time,1,10) as day "
+                    f"FROM words_answer_records {where}",
                     params
                 )
-                recent_cnt = int(recent_row['cnt'] or 0) if recent_row else 0
-                d['daily_avg'] = recent_cnt / active_days
-            else:
-                d['daily_avg'] = 0
+                streak_set = {str(r['day'])[:10] for r in (streak_rows or []) if r['day']}
+            d['longest_streak'] = self._longest_streak(streak_set)
 
-        # ---- 各年级掌握率（复用上面已算好的 all_scores，不重复计算） ----
+            if use_daily:
+                try:
+                    recent_row = self.db.fetch_one(
+                        f"SELECT COUNT(DISTINCT word_id) as cnt FROM user_word_daily {where} "
+                        f"AND day>=? AND day<=?",
+                        params + [start_day, end_day]
+                    )
+                    recent_cnt = int(recent_row['cnt'] or 0) if recent_row else 0
+                except Exception as e:
+                    print(f"[overview] 近30天单词数读取失败，回退作答表: {e}")
+                    recent_cnt = self._recent_word_count(where, params, start_day)
+            else:
+                recent_cnt = self._recent_word_count(where, params, start_day)
+
+            d['daily_avg'] = (recent_cnt / d['active_days']) if d['active_days'] else 0
+
+        # ---- 各年级掌握率（复用上面已读出的四档，不再重算评分） ----
         all_grades = self.db.fetch_all("SELECT grade_name FROM grades ORDER BY grade_id")
         grade_rates = []
         for g in all_grades:
@@ -235,9 +349,9 @@ class OverviewPage:
                 [gname]
             )
             gids = set(int(r['word_id']) for r in gwords)
-            g_scores = {wid: s for wid, s in all_scores.items() if wid in gids}
-            g_total = len(g_scores)
-            g_mastered = sum(1 for _, st in g_scores.values() if st == 'mastered')
+            g_tiers = {wid: s for wid, s in all_tiers.items() if wid in gids}
+            g_total = len(g_tiers)
+            g_mastered = sum(1 for _, st in g_tiers.values() if is_mastered(st))
             if g_total > 0:
                 grade_rates.append((gname, g_mastered / g_total))
         if grade_rates:
@@ -258,10 +372,10 @@ class OverviewPage:
             for ur in (unit_rows or []):
                 uw_ids = set(int(r['word_id']) for r in self.db.fetch_all(
                     "SELECT word_id FROM words WHERE unit_id=?", [ur['unit_id']]))
-                u_scores = {wid: s for wid, s in all_scores.items() if wid in uw_ids}
-                u_total = len(u_scores)
+                u_tiers = {wid: s for wid, s in all_tiers.items() if wid in uw_ids}
+                u_total = len(u_tiers)
                 if u_total > 0:
-                    u_mastered = sum(1 for _, st in u_scores.values() if st == 'mastered')
+                    u_mastered = sum(1 for _, st in u_tiers.values() if is_mastered(st))
                     unit_rates.append((ur['unit_name'], u_mastered / u_total))
             if unit_rates:
                 unit_rates.sort(key=lambda x: x[1])
@@ -271,6 +385,40 @@ class OverviewPage:
                 d['worst_unit'] = '无数据'
                 d['best_unit'] = '无数据'
         return d
+
+    @staticmethod
+    def _longest_streak(day_set):
+        """从日期字符串集合计算最长连续学习天数（口径与云端 study_days 一致）"""
+        dates = []
+        for s in day_set:
+            try:
+                dates.append(datetime.date.fromisoformat(str(s)[:10]))
+            except ValueError:
+                continue
+        if not dates:
+            return 0
+        dates = sorted(set(dates))
+        longest = current = 1
+        for prev, cur in zip(dates, dates[1:]):
+            if (cur - prev).days == 1:
+                current += 1
+                longest = max(longest, current)
+            else:
+                current = 1
+        return longest
+
+    def _recent_word_count(self, where, params, start_day):
+        """近30天涉及单词数：作答表回退口径"""
+        try:
+            row = self.db.fetch_one(
+                f"SELECT COUNT(DISTINCT word_id) as cnt FROM words_answer_records {where} "
+                f"AND answer_time>=?",
+                params + [start_day + ' 00:00:00']
+            )
+            return int(row['cnt'] or 0) if row else 0
+        except Exception as e:
+            print(f"[overview] 近30天单词数回退失败: {e}")
+            return 0
 
     def _get_selected_user_name(self):
         if self.selected_user_id is None:
@@ -294,6 +442,7 @@ class OverviewPage:
         if not self.is_admin: return
         self.selected_user_id = user_id
         self.user_data['home_filter']['selected_user_id'] = user_id
+        self.user_data['home_filter']['user_selected'] = True
         self._data_cache = None
         if self.user_sheet: self.page.close(self.user_sheet)
         self.page.update()
@@ -365,12 +514,30 @@ class OverviewPage:
                 margin=ft.margin.symmetric(horizontal=20, vertical=2),
             )
 
-        # 总览卡片
+        # 全部用户 / 未选择：只提示选择用户，不展示会被误读成 0 的统计卡片
+        if self.selected_user_id is None:
+            self.content.controls = [
+                filter_row,
+                ft.Container(
+                    padding=ft.padding.symmetric(horizontal=28, vertical=48),
+                    content=ft.Column([
+                        ft.Icon(ft.Icons.PERSON_OUTLINE, size=48, color=ft.Colors.BLUE_300),
+                        ft.Text("请先选择具体用户", size=16, weight=ft.FontWeight.BOLD,
+                                color=ft.Colors.BLUE_800, text_align=ft.TextAlign.CENTER),
+                        ft.Text("“全部用户”不汇总个人英语统计，请在顶部选择一名学生后查看",
+                                size=12, color=ft.Colors.GREY_600, text_align=ft.TextAlign.CENTER),
+                    ], spacing=10, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                    alignment=ft.alignment.center,
+                ),
+            ]
+            return
+
+        # 总览卡片（掌握口径：已掌握 = 已精通 + 已掌握，均来自 user_words）
         overview_items = [
             ("总单词数", self.data.get('word_total', 0), ft.Colors.BLUE_700, ft.Icons.BOOK),
-            ("掌握率", f"{self.data.get('mastery_rate', 0):.1f}%", ft.Colors.GREEN_700, ft.Icons.PERCENT),
-            ("总答题次数", self.data.get('total_attempts', 0), ft.Colors.PURPLE_700, ft.Icons.EDIT),
-            ("总学习时长", f"{self.data.get('total_hours', 0):.1f}h", ft.Colors.ORANGE_700, ft.Icons.TIMER),
+            ("已学词", self.data.get('total_learned', 0), ft.Colors.TEAL_700, ft.Icons.SCHOOL),
+            ("已掌握(含精通)", self.data.get('mastered', 0), ft.Colors.GREEN_700, ft.Icons.CHECK_CIRCLE),
+            ("掌握率", f"{self.data.get('mastery_rate', 0):.1f}%", ft.Colors.PURPLE_700, ft.Icons.PERCENT),
         ]
         overview_grid = ft.GridView(
             controls=[self._build_overview_item(*item) for item in overview_items],
@@ -401,9 +568,15 @@ class OverviewPage:
         metric_data = [
             ("累计学习", self.data.get('total_learned', 0), ft.Icons.SCHOOL, ft.Colors.PURPLE_600, ft.Colors.PURPLE_100),
             ("未学习", self.data.get('unlearned', 0), ft.Icons.HOURGLASS_TOP, ft.Colors.GREY_600, ft.Colors.GREY_100),
-            ("已掌握", self.data.get('mastered', 0), ft.Icons.CHECK_CIRCLE, ft.Colors.GREEN_600, ft.Colors.GREEN_100),
-            ("未掌握", self.data.get('unmastered', 0), ft.Icons.CANCEL, ft.Colors.RED_600, ft.Colors.RED_100),
-            ("平均作答", f"{self.data.get('avg_duration', 0):.1f}s", ft.Icons.TIMER, ft.Colors.ORANGE_600, ft.Colors.ORANGE_100),
+            ("已精通", self.data.get('status_expert', 0), ft.Icons.WORKSPACE_PREMIUM, ft.Colors.GREEN_800, ft.Colors.GREEN_200),
+            ("已掌握", self.data.get('status_mastered', 0), ft.Icons.CHECK_CIRCLE, ft.Colors.GREEN_600, ft.Colors.GREEN_100),
+            ("待巩固", self.data.get('status_learning', 0), ft.Icons.AUTORENEW, ft.Colors.BLUE_600, ft.Colors.BLUE_100),
+            ("初始期", self.data.get('status_review', 0), ft.Icons.HOURGLASS_BOTTOM, ft.Colors.AMBER_800, ft.Colors.AMBER_100),
+            ("陌生词", self.data.get('status_unmastered', 0), ft.Icons.HELP_OUTLINE, ft.Colors.RED_600, ft.Colors.RED_100),
+            ("答题次数", self.data.get('total_attempts', 0), ft.Icons.EDIT, ft.Colors.INDIGO_600, ft.Colors.INDIGO_100),
+            ("学习时长", f"{self.data.get('total_hours', 0):.1f}h", ft.Icons.TIMER, ft.Colors.ORANGE_700, ft.Colors.ORANGE_100),
+            ("平均作答", f"{self.data.get('avg_duration', 0):.1f}s", ft.Icons.SPEED, ft.Colors.CYAN_700, ft.Colors.CYAN_100),
+            ("平均正确率", f"{self.data.get('avg_accuracy', 0)*100:.1f}%", ft.Icons.TRACK_CHANGES, ft.Colors.GREEN_700, ft.Colors.GREEN_100),
             ("透视卡依赖", f"{self.data.get('clue_dependency', 0)*100:.1f}%", ft.Icons.LIGHTBULB, ft.Colors.PURPLE_600, ft.Colors.PURPLE_100),
         ]
         metric_grid = ft.GridView(
@@ -433,10 +606,12 @@ class OverviewPage:
             (best_label, best, ft.Colors.GREEN_200, ft.Icons.ARROW_UPWARD),
             ("平均掌握评分", f"{avg_score*100:.1f}分", ft.Colors.ORANGE_200, ft.Icons.STAR),
             ("日均学习", f"{daily_avg:.1f}", ft.Colors.PURPLE_200, ft.Icons.CALENDAR_TODAY),
+            ("近30天活跃", f"{self.data.get('active_days', 0)}天", ft.Colors.BLUE_200, ft.Icons.EVENT_AVAILABLE),
+            ("最长连续", f"{self.data.get('longest_streak', 0)}天", ft.Colors.CYAN_200, ft.Icons.LOCAL_FIRE_DEPARTMENT),
         ]
         mini_grid = ft.GridView(
             controls=[self._build_mini_card(label, value, bg, icon) for label, value, bg, icon in mini_data],
-            runs_count=4, spacing=8, run_spacing=8, child_aspect_ratio=1.0
+            runs_count=3, spacing=8, run_spacing=8, child_aspect_ratio=1.0
         )
         mini_cards = ft.Container(
             padding=ft.padding.symmetric(horizontal=20, vertical=8),

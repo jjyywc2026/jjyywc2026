@@ -169,17 +169,15 @@ class GiftConfigTab(AdminBaseTab):
             self.snack(f"加载失败: {e}")
             return
         tiles = []
-        total_prob = sum(float(r.get('drop_probability') or 0) for r in rows or [])
         for idx, r in enumerate(rows or []):
             prob = float(r.get('drop_probability') or 0)
-            pct = (prob / total_prob * 100) if total_prob > 0 else 0
             is_g = r.get('is_guaranteed')
             guaranteed = "保底" if (is_g == 1 or is_g == '1' or is_g is True) else ""
             item_q = r.get('item_quality')
             q_color = self.QUALITY_COLORS.get(item_q, ft.Colors.GREY_700) if item_q else ft.Colors.GREY_700
             min_q = r.get('min_quantity', 1) or 1
             max_q = r.get('max_quantity', 1) or 1
-            qty_range = f"{min_q}~{max_q}" if min_q != max_q else str(r.get('drop_quantity',1))
+            qty_range = f"{min_q}~{max_q}" if min_q != max_q else str(min_q)
             card_bg = ft.Colors.WHITE if idx % 2 == 0 else ft.Colors.GREY_50
             tiles.append(ft.Container(
                 content=ft.Column([
@@ -198,7 +196,7 @@ class GiftConfigTab(AdminBaseTab):
                     ], spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                     ft.Row([
                         ft.Text(f"数量:{qty_range}", size=9, color=ft.Colors.GREY_600),
-                        ft.Text(f"概率:{prob} ({pct:.1f}%)", size=9, color=ft.Colors.GREY_600),
+                        ft.Text(f"概率:{prob}%", size=9, color=ft.Colors.GREY_600),
                         ft.Text(f"权重:{r.get('weight','-')}", size=9, color=ft.Colors.GREY_600),
                         ft.Text(f"ID:{r['drop_item_id']}", size=8, color=ft.Colors.GREY_400),
                         ft.Container(expand=True),
@@ -236,10 +234,8 @@ class GiftConfigTab(AdminBaseTab):
             style=ft.ButtonStyle(bgcolor=ft.Colors.PURPLE_50, color=ft.Colors.PURPLE_800),
             on_click=lambda e: self._browse_drop_items(dlg, item_btn))
 
-        qty_tf = ft.TextField(label="掉落数量", value=str(item.get('drop_quantity',1) if is_edit else 1),
-                              keyboard_type=ft.KeyboardType.NUMBER, border_radius=8)
-        prob_tf = ft.TextField(label="掉落概率", value=str(item.get('drop_probability',1.0) if is_edit else 1.0),
-                               border_radius=8)
+        prob_tf = ft.TextField(label="掉落概率(%)", value=str(item.get('drop_probability',100) if is_edit else 100),
+                               border_radius=8, hint_text="0-100，100 表示必掉")
         weight_tf = ft.TextField(label="权重", value=str(item.get('weight',1) if is_edit else 1),
                                  keyboard_type=ft.KeyboardType.NUMBER, border_radius=8)
         guar_dd = ft.Dropdown(label="是否保底", border_radius=8,
@@ -257,12 +253,24 @@ class GiftConfigTab(AdminBaseTab):
                 return
             try:
                 drop_id = int(drop_id)
-                qty = int(qty_tf.value or 1)
-                prob = float(prob_tf.value or 1.0)
+                prob = float(prob_tf.value or 100)
                 weight = int(weight_tf.value or 1)
                 guaranteed = 1 if guar_dd.value == "是" else 0
                 min_q = int(min_tf.value or 1)
                 max_q = int(max_tf.value or 1)
+                # 桌面端优先读 min_quantity/max_quantity，drop_quantity 只是旧字段兜底；
+                # 这里让旧字段跟着最小数量走，避免两个数量字段各说各话。
+                qty = min_q
+                # 桌面端按 random()*100 <= drop_probability 判定，所以这里必须是 0-100 的百分数
+                if prob < 0 or prob > 100:
+                    self.snack("掉落概率需在 0-100 之间（100 = 必掉）")
+                    return
+                if weight < 1:
+                    self.snack("权重必须大于 0")
+                    return
+                if min_q < 1 or max_q < min_q:
+                    self.snack("最小数量需 ≥1，且不能大于最大数量")
+                    return
                 if is_edit:
                     self.db.execute(
                         """UPDATE gift_pack_rules SET drop_item_id=?, drop_quantity=?, drop_probability=?,
@@ -277,7 +285,7 @@ class GiftConfigTab(AdminBaseTab):
                 op = 'edit_drop' if is_edit else 'add_drop'
                 self._log_operation(op, 'gift_pack_rule', target_id=item['id'] if is_edit else self._current_gift_id,
                                     target_name=f"礼包#{self._current_gift_id} 掉落物品#{drop_id}",
-                                    details=f"数量:{qty} 概率:{prob} 保底:{'是' if guaranteed else '否'} 最小:{min_q} 最大:{max_q} 权重:{weight}")
+                                    details=f"概率:{prob} 保底:{'是' if guaranteed else '否'} 最小:{min_q} 最大:{max_q} 权重:{weight}")
                 self.snack("已保存")
                 self._close_dialog(dlg)
                 self.page.run_task(self._load_drops)
@@ -288,7 +296,7 @@ class GiftConfigTab(AdminBaseTab):
             title=ft.Text("编辑掉落" if is_edit else "添加掉落", size=16, weight=ft.FontWeight.BOLD),
             content=ft.Container(content=ft.Column([
                 item_btn,
-                qty_tf, prob_tf, weight_tf, guar_dd, min_tf, max_tf,
+                prob_tf, weight_tf, guar_dd, min_tf, max_tf,
             ], spacing=8, scroll=ft.ScrollMode.ADAPTIVE), width=380, padding=4),
             actions=[
                 ft.TextButton("取消", on_click=lambda e: self._close_dialog(dlg)),

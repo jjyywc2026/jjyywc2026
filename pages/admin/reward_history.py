@@ -64,54 +64,68 @@ class RewardHistoryTab(AdminBaseTab):
         except Exception:
             pass
 
+    def _union_sql(self, where_user, per_limit):
+        """三张来源表各自取前 N 条后 UNION。
+
+        排序必须带稳定次序键：同一秒内可能有多条记录（reward_histories 有上千组同秒数据），
+        只按时间排序时 SQLite 不保证分页稳定，会导致翻页重复/漏条。
+        因此每条记录附带 (src, src_id)：src 区分来源表，src_id 是各表主键。
+        """
+        return f"""
+            SELECT * FROM (
+                SELECT user_id, reward_type, reward_value, item_id, item_quantity,
+                       rule_id, milestone_number, awarded_at,
+                       CAST(NULL AS TEXT) as reason, CAST(NULL AS TEXT) as operator,
+                       1 as src, history_id as src_id
+                FROM reward_histories {where_user}
+                ORDER BY awarded_at DESC, history_id DESC LIMIT {per_limit}
+            ) h
+            UNION ALL
+            SELECT * FROM (
+                SELECT user_id, reward_type, reward_value, item_id, item_quantity,
+                       CAST(NULL AS INTEGER) as rule_id, CAST(NULL AS INTEGER) as milestone_number,
+                       created_at as awarded_at, reason, operator,
+                       2 as src, id as src_id
+                FROM reward_distribution {where_user}
+                ORDER BY created_at DESC, id DESC LIMIT {per_limit}
+            ) d
+            UNION ALL
+            SELECT * FROM (
+                SELECT user_id, 'item' as reward_type, CAST(NULL AS REAL) as reward_value,
+                       item_id, quantity as item_quantity,
+                       CAST(NULL AS INTEGER) as rule_id, CAST(NULL AS INTEGER) as milestone_number,
+                       operation_time as awarded_at, details as reason, '管理员' as operator,
+                       3 as src, operation_id as src_id
+                FROM item_operation_history
+                WHERE operation_type='admin_grant' {('AND user_id=?' if where_user else '')}
+                ORDER BY operation_time DESC, operation_id DESC LIMIT {per_limit}
+            ) g
+        """
+
     async def _reload(self, user_id):
         import asyncio
         await asyncio.sleep(0.05)
         self._current_uid = user_id
         self._loaded = 0
         self._has_more = True
-        self._load_rule_map()
-        self._load_gift_contents()
+        # 规则名/礼包内容各是一次云端查询，同步跑会把加载圈卡住
+        await asyncio.to_thread(self._load_rule_map)
+        await asyncio.to_thread(self._load_gift_contents)
 
         def _query():
             try:
                 # 每张表先按时间倒序取N条，再UNION合并，避免全表扫描
                 per_limit = limit = INITIAL_LIMIT
                 where_user = "WHERE user_id=?" if user_id else ""
-                union_sql = f"""
-                    SELECT * FROM (
-                        SELECT user_id, reward_type, reward_value, item_id, item_quantity,
-                               rule_id, milestone_number, awarded_at,
-                               CAST(NULL AS TEXT) as reason, CAST(NULL AS TEXT) as operator
-                        FROM reward_histories {where_user}
-                        ORDER BY awarded_at DESC LIMIT {per_limit}
-                    ) h
-                    UNION ALL
-                    SELECT * FROM (
-                        SELECT user_id, reward_type, reward_value, item_id, item_quantity,
-                               CAST(NULL AS INTEGER) as rule_id, CAST(NULL AS INTEGER) as milestone_number,
-                               created_at as awarded_at, reason, operator
-                        FROM reward_distribution {where_user}
-                        ORDER BY created_at DESC LIMIT {per_limit}
-                    ) d
-                    UNION ALL
-                    SELECT * FROM (
-                        SELECT user_id, 'item' as reward_type, CAST(NULL AS REAL) as reward_value,
-                               item_id, quantity as item_quantity,
-                               CAST(NULL AS INTEGER) as rule_id, CAST(NULL AS INTEGER) as milestone_number,
-                               operation_time as awarded_at, details as reason, '管理员' as operator
-                        FROM item_operation_history
-                        WHERE operation_type='admin_grant' {('AND user_id=?' if user_id else '')}
-                        ORDER BY operation_time DESC LIMIT {per_limit}
-                    ) g
-                """
+                union_sql = self._union_sql(where_user, per_limit)
                 params = [user_id, user_id, user_id, limit + 1] if user_id else [limit + 1]
                 return self.db.fetch_all(
                     f"""SELECT combined.*, u.username, i.name as item_name, i.quality as item_quality
                         FROM ({union_sql}) combined
                         LEFT JOIN users u ON combined.user_id=u.user_id
                         LEFT JOIN items i ON combined.item_id=i.id
-                        ORDER BY combined.awarded_at DESC LIMIT ?""",
+                        ORDER BY combined.awarded_at DESC, combined.src, combined.src_id DESC
+                        LIMIT ?""",
                     params), None
             except Exception as e:
                 return None, str(e)
@@ -141,40 +155,15 @@ class RewardHistoryTab(AdminBaseTab):
                 # 每张表先取(offset+limit)条，再UNION合并排序，避免全表扫描
                 per_limit = offset + PAGE_SIZE
                 where_user = "WHERE user_id=?" if user_id else ""
-                union_sql = f"""
-                    SELECT * FROM (
-                        SELECT user_id, reward_type, reward_value, item_id, item_quantity,
-                               rule_id, milestone_number, awarded_at,
-                               CAST(NULL AS TEXT) as reason, CAST(NULL AS TEXT) as operator
-                        FROM reward_histories {where_user}
-                        ORDER BY awarded_at DESC LIMIT {per_limit}
-                    ) h
-                    UNION ALL
-                    SELECT * FROM (
-                        SELECT user_id, reward_type, reward_value, item_id, item_quantity,
-                               CAST(NULL AS INTEGER) as rule_id, CAST(NULL AS INTEGER) as milestone_number,
-                               created_at as awarded_at, reason, operator
-                        FROM reward_distribution {where_user}
-                        ORDER BY created_at DESC LIMIT {per_limit}
-                    ) d
-                    UNION ALL
-                    SELECT * FROM (
-                        SELECT user_id, 'item' as reward_type, CAST(NULL AS REAL) as reward_value,
-                               item_id, quantity as item_quantity,
-                               CAST(NULL AS INTEGER) as rule_id, CAST(NULL AS INTEGER) as milestone_number,
-                               operation_time as awarded_at, details as reason, '管理员' as operator
-                        FROM item_operation_history
-                        WHERE operation_type='admin_grant' {('AND user_id=?' if user_id else '')}
-                        ORDER BY operation_time DESC LIMIT {per_limit}
-                    ) g
-                """
+                union_sql = self._union_sql(where_user, per_limit)
                 params = [user_id, user_id, user_id, PAGE_SIZE + 1, offset] if user_id else [PAGE_SIZE + 1, offset]
                 return self.db.fetch_all(
                     f"""SELECT combined.*, u.username, i.name as item_name, i.quality as item_quality
                         FROM ({union_sql}) combined
                         LEFT JOIN users u ON combined.user_id=u.user_id
                         LEFT JOIN items i ON combined.item_id=i.id
-                        ORDER BY combined.awarded_at DESC LIMIT ? OFFSET ?""",
+                        ORDER BY combined.awarded_at DESC, combined.src, combined.src_id DESC
+                        LIMIT ? OFFSET ?""",
                     params), None
             except Exception as e:
                 return None, str(e)

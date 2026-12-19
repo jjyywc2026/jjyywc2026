@@ -368,19 +368,28 @@ class CihaiMaterialTab(AdminBaseTab):
         type_dd.on_change = _on_type_change
         char_count_ref.value = f"{len(content_tf.value or '')}字"
 
-        def on_submit():
+        async def on_submit():
             content = (content_tf.value or '').strip()
             if not content:
-                self.snack("请输入题目内容"); return
+                self.snack("请输入题目内容")
+                return False
             cn = type_dd.value or '好句'
             en = TYPE_REVERSE.get(cn, 'sentence')
             diff_cn_val = diff_dd.value or '中等'
             diff_id_val = DIFF_REVERSE.get(diff_cn_val, 1)
             now = (datetime.datetime.utcnow() + datetime.timedelta(hours=8)).strftime('%Y-%m-%d %H:%M:%S')
             try:
+                dup_sql = ("SELECT id FROM materials WHERE type=? AND TRIM(content)=TRIM(?)"
+                           + (" AND id<>?" if is_edit else ""))
+                dup_args = [en, content] + ([mat['id']] if is_edit else [])
+                dup = await asyncio.to_thread(self.db.fetch_one, dup_sql, dup_args)
+                if dup:
+                    self.snack(f"「{cn}」里已经有完全相同的内容，不用重复添加")
+                    return False
                 if is_edit:
                     before = {k: mat.get(k) for k in ['content', 'type', 'difficulty_id']}
-                    self.db.execute(
+                    await asyncio.to_thread(
+                        self.db.execute,
                         "UPDATE materials SET content=?, type=?, difficulty_id=? WHERE id=?",
                         [content, en, diff_id_val, mat['id']])
                     after = {'content': content, 'type': en, 'difficulty_id': diff_id_val}
@@ -389,16 +398,19 @@ class CihaiMaterialTab(AdminBaseTab):
                                         details=f"类型:{cn},难度:{diff_cn_val}",
                                         before_state=before, after_state=after)
                 else:
-                    self.db.execute(
+                    await asyncio.to_thread(
+                        self.db.execute,
                         "INSERT INTO materials (content, type, difficulty_id, created_at) VALUES (?,?,?,?)",
                         [content, en, diff_id_val, now])
                     after = {'content': content, 'type': en, 'difficulty_id': diff_id_val}
                     self._log_operation("add_cihai_material", "materials", target_name=content[:30],
                                         details=f"类型:{cn},难度:{diff_cn_val}", after_state=after)
                 self.snack("已保存")
-                self.page.run_task(self._reload)
+                await self._reload()
+                return True
             except Exception as ex:
                 self.snack(f"保存失败: {ex}")
+                return False
 
         body = ft.Column([
             content_tf,
@@ -420,9 +432,20 @@ class CihaiMaterialTab(AdminBaseTab):
                              success_msg="已删除", loading_msg="删除中...")
 
     async def _do_delete_material(self, mat_id):
-        self.db.execute("DELETE FROM materials WHERE id=?", [mat_id])
+        await asyncio.to_thread(
+            self.db.execute, "DELETE FROM materials WHERE id=?", [mat_id])
         self._log_operation("delete_cihai_material", "materials", target_id=mat_id)
         await self._reload()
+
+    async def _run_dialog_save(self, dlg, on_save):
+        """先保存、成功才关窗：校验或写库失败时保留用户已填内容。"""
+        try:
+            ok = await on_save()
+        except Exception as ex:
+            self.snack(f"保存失败: {ex}")
+            ok = False
+        if ok:
+            self._close_dialog(dlg)
 
     # ---------- 美化弹窗 ----------
     def _beauty_dialog(self, title, icon, icon_color, body, on_save, save_color):
@@ -439,7 +462,7 @@ class CihaiMaterialTab(AdminBaseTab):
             actions=[
                 ft.TextButton("取消", on_click=lambda e: self._close_dialog(dlg),
                               style=ft.ButtonStyle(color="#6B7280")),
-                ft.ElevatedButton("保存", on_click=lambda e: (self._close_dialog(dlg), on_save()),
+                ft.ElevatedButton("保存", on_click=lambda e: self.page.run_task(self._run_dialog_save, dlg, on_save),
                     style=ft.ButtonStyle(bgcolor=save_color, color=ft.Colors.WHITE,
                         shape=ft.RoundedRectangleBorder(radius=8),
                         padding=ft.padding.symmetric(horizontal=20, vertical=8), elevation=2)),

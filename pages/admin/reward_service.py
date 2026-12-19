@@ -147,13 +147,24 @@ class RewardService:
         return True, f"经验+{value} (当前{new})"
 
     def _check_level_up(self, user_id, new_exp):
-        """循环检查升级，直到经验不够升下一级"""
+        """循环检查升级，直到经验不够升下一级。
+
+        阈值表是 level_experience_rules（level_id, min_experience, max_experience），
+        与桌面端 calculate_progress 同一口径：经验 >= max_experience 就进下一级。
+        原来查的是 levels.required_experience —— 该表没有这一列，查询必然报错，
+        又被 except 吞掉，导致 App 发放经验从来不会升级。
+        """
         try:
             u = self.db.fetch_one("SELECT level_id FROM users WHERE user_id=?", [user_id])
             cur = int(u['level_id'] or 1) if u else 1
             while cur < 200:
-                req = self.db.fetch_one("SELECT required_experience FROM levels WHERE level_id=?", [cur])
-                required = int(req['required_experience'] or 100) if req else 100
+                req = self.db.fetch_one(
+                    "SELECT max_experience FROM level_experience_rules WHERE level_id=?", [cur])
+                if not req:
+                    break
+                required = int(req['max_experience'] or 0)
+                if required <= 0:
+                    break
                 if new_exp >= required:
                     cur += 1
                     self.db.execute("UPDATE users SET level_id=? WHERE user_id=?", [cur, user_id])

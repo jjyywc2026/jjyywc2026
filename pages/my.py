@@ -8,6 +8,7 @@ import sqlite3
 from app_paths import get_app_dir, get_log_dir
 from auth import save_login_config, load_login_config
 from pages.notification_center import NotificationCenter
+from sync_http import ALL_TABLES as SYNC_TABLES
 
 # 账户状态映射
 STATUS_MAP = {
@@ -18,12 +19,6 @@ STATUS_MAP = {
     4: ("注销中", ft.Colors.GREY_600),
     5: ("已注销", ft.Colors.GREY_400),
 }
-
-SYNC_TABLES = ["users", "grades", "volumes", "units", "questions", "words",
-               "words_answer_records", "user_chinese_culture_answer_history",
-               "user_chinese_culture_questions_history",
-               "user_chinese_culture_answer_summary", "chinese_sentences_history"]
-
 
 class MyPage:
     def __init__(self, page: ft.Page, user_data: dict):

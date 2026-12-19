@@ -151,6 +151,38 @@ class TursoClient:
                 raise DatabaseError(f"未知错误: {str(e)}")
         raise last_exception or DatabaseError("请求失败，请检查网络")
 
+    def execute_batch_statements(self, statements, timeout=40):
+        """一次 pipeline 请求执行多条 (sql, params)。
+
+        级联删除要清几十张表，逐条发请求会几十秒不返回；
+        这里一次往返发完，单条失败不影响其它条，返回失败描述列表。
+        """
+        self._ensure_config()
+        reqs = []
+        for sql, params in statements:
+            args = []
+            for p in (params or []):
+                if p is None:
+                    args.append({"type": "null", "value": None})
+                else:
+                    args.append({"type": "text", "value": str(p)})
+            reqs.append({"type": "execute", "stmt": {"sql": sql, "args": args}})
+        reqs.append({"type": "close"})
+        url = self.url.rstrip("/") + "/v2/pipeline"
+        resp = self._session.post(url, json={"requests": reqs}, timeout=timeout)
+        if resp.status_code != 200:
+            raise DatabaseError(f"批量执行失败 ({resp.status_code}): {str(resp.text)[:200]}")
+        data = resp.json()
+        errors = []
+        for i, item in enumerate(data.get("results") or []):
+            if i >= len(statements):
+                break
+            if "error" in item:
+                errors.append(f"{statements[i][0][:60]}: {item['error']}")
+            elif isinstance(item.get("response"), dict) and "error" in item["response"]:
+                errors.append(f"{statements[i][0][:60]}: {item['response']['error']}")
+        return errors
+
     def _get_col_names(self, sql, cols):
         """缓存列名映射"""
         if sql not in self._col_cache:

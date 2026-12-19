@@ -1,7 +1,6 @@
 # pages/admin/monitor_events.py
 import flet as ft
 import asyncio
-import datetime
 from .base import AdminBaseTab
 
 # 事件类型元数据：严格按监控端实际写入的类型，颜色遵循告警级别约定
@@ -48,6 +47,8 @@ EVENT_META = {
 class MonitorEventsTab(AdminBaseTab):
     """监控事件：查看桌面端 watchdog 上报的所有事件记录"""
 
+    PAGE_SIZE = 100
+
     def __init__(self, page):
         super().__init__(page)
         self._content = None
@@ -56,6 +57,14 @@ class MonitorEventsTab(AdminBaseTab):
         self._all_events = []
         self._filter_type = 'all'
         self._count_text = None
+        self._loaded = 0
+        self._has_more = True
+        self._total = 0
+        self._loading = False
+        self._shown = 0
+        self._more_btn = None
+        self._empty_ctrl = None
+        self._req_id = 0
 
     def build(self):
         self._list_view = ft.ListView(spacing=4, expand=True)
@@ -98,9 +107,18 @@ class MonitorEventsTab(AdminBaseTab):
 
     def _on_filter_change(self, e):
         self._filter_type = self._type_dropdown.value
-        self._render_list()
+        # 类型筛选必须走服务端查询：只对“最近 200 条”做前端过滤会把
+        # 崩溃、卡死重启等低频事件误判成“无记录”
+        self.page.run_task(self._load_events, True)
 
-    async def _load_events(self):
+    async def _load_events(self, reset=True):
+        # 追加请求排队等前一次结束；筛选（reset）请求则直接发起，
+        # 用 _req_id 丢弃过期结果，避免快速切换筛选时后到的旧结果覆盖新列表
+        if not reset and self._loading:
+            return
+        self._req_id += 1
+        req = self._req_id
+        self._loading = True
         self._loading_ring.visible = True
         try:
             if self._loading_ring.page is not None:
@@ -108,16 +126,35 @@ class MonitorEventsTab(AdminBaseTab):
         except Exception:
             pass
 
+        if reset:
+            self._all_events = []
+            self._loaded = 0
+            self._has_more = True
+        offset = self._loaded
+        ftype = self._filter_type or 'all'
+        page_size = self.PAGE_SIZE
+
         def _query():
             try:
+                where = " WHERE event_type <> 'test_event'"
+                params = []
+                if ftype != 'all':
+                    where += " AND event_type = ?"
+                    params.append(ftype)
+                total = self.db.fetch_one(
+                    f"SELECT COUNT(*) AS c FROM monitor_events{where}", params)
                 rows = self.db.fetch_all(
-                    "SELECT * FROM monitor_events WHERE event_type <> 'test_event' "
-                    "ORDER BY created_at DESC LIMIT 200")
-                return rows, None
+                    f"SELECT * FROM monitor_events{where} "
+                    "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                    params + [page_size, offset])
+                return rows or [], int((total or {}).get('c') or 0), None
             except Exception as e:
-                return None, str(e)
+                return None, 0, str(e)
 
-        rows, err = await asyncio.to_thread(_query)
+        rows, total, err = await asyncio.to_thread(_query)
+        if req != self._req_id:
+            return  # 已被更新的筛选请求取代
+        self._loading = False
         self._loading_ring.visible = False
         try:
             if self._loading_ring.page is not None:
@@ -129,26 +166,60 @@ class MonitorEventsTab(AdminBaseTab):
             self.snack(f"加载失败: {err}")
             return
 
-        self._all_events = rows or []
-        self._render_list()
+        self._total = total
+        self._all_events.extend(rows)
+        self._loaded += len(rows)
+        self._has_more = self._loaded < total
+        self._render_list(None if reset else rows)
 
-    def _render_list(self):
-        tiles = []
-        # test_event 只用于历史联调，业务上不产生，统一隐藏
-        filtered = [e for e in self._all_events if e.get('event_type') != 'test_event']
-        if self._filter_type != 'all':
-            filtered = [e for e in filtered if e.get('event_type', '') == self._filter_type]
-
-        for e in filtered:
-            tiles.append(self._event_card(e))
-
-        if not tiles:
-            tiles.append(self._empty("无记录\n桌面端 watchdog 运行后自动上报"))
+    def _render_list(self, new_rows=None):
+        """new_rows=None 全量重建；传入新一页时只追加，避免重复渲染上千张卡片"""
+        if new_rows is None:
+            self._shown = 0
+            self._empty_ctrl = None
+            controls = []
+            for e in self._all_events:
+                if e.get('event_type') == 'test_event':
+                    continue
+                controls.append(self._event_card(e))
+                self._shown += 1
+            if not controls:
+                self._empty_ctrl = self._empty("无记录\n桌面端 watchdog 运行后自动上报")
+                controls.append(self._empty_ctrl)
+        else:
+            controls = list(self._list_view.controls or [])
+            if self._more_btn is not None and controls and controls[-1] is self._more_btn:
+                controls.pop()
+            if self._empty_ctrl is not None:
+                controls = [c for c in controls if c is not self._empty_ctrl]
+                self._empty_ctrl = None
+            for e in new_rows:
+                if e.get('event_type') == 'test_event':
+                    continue
+                controls.append(self._event_card(e))
+                self._shown += 1
 
         if self._count_text is not None:
-            self._count_text.value = f"显示 {len(filtered)} 条（取自最近 200 条）"
+            if self._has_more:
+                self._count_text.value = f"已显示 {self._shown} / 共 {self._total} 条"
+            else:
+                self._count_text.value = f"共 {self._shown} 条"
 
-        self._list_view.controls = tiles
+        self._more_btn = None
+        if self._has_more:
+            self._more_btn = ft.Container(
+                content=ft.Row([
+                    ft.Text(f"加载更多（已显示 {self._shown} / {self._total}）",
+                            size=11, color=ft.Colors.BLUE_600),
+                ], alignment=ft.MainAxisAlignment.CENTER, spacing=6),
+                alignment=ft.alignment.center,
+                padding=ft.padding.symmetric(vertical=10),
+                on_click=lambda e: self.page.run_task(self._load_events, False),
+                ink=True,
+            )
+            controls.append(self._more_btn)
+
+        self._list_view.controls = controls
         try:
             self.page.update()
         except Exception:

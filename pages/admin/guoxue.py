@@ -9,6 +9,8 @@ DIFFICULTY_NAMES = {1: "简单", 2: "普通", 3: "困难"}
 CATEGORY_OPTIONS = ["中国地理", "传统文化", "历史典故", "名著与常识",
                     "诗词曲赋", "经典蒙学", "文言文基础", "文学常识"]
 
+PAGE_SIZE = 50
+
 
 class GuoxueManagementTab(AdminBaseTab):
     """国学管理：题目管理 + 测试配置管理"""
@@ -99,16 +101,34 @@ class GuoxueManagementTab(AdminBaseTab):
         return self._cat_filter
 
     async def _reload_questions(self):
-        """加载题目列表（按分类筛选，最多50条）"""
-        cat = self._cat_filter.value if self._cat_filter else "__all__"
-        def _query():
-            if cat == "__all__":
-                return self._safe_q("SELECT * FROM questions ORDER BY id DESC LIMIT 50")
-            return self._safe_q("SELECT * FROM questions WHERE category=? ORDER BY id DESC LIMIT 50", [cat])
+        """重载第一页（按分类筛选，分页加载）"""
+        self._q_offset = 0
+        await self._fetch_questions(reset=True)
 
-        rows = await asyncio.to_thread(_query)
+    async def _fetch_questions(self, reset=False):
+        cat = self._cat_filter.value if self._cat_filter else "__all__"
+        offset = 0 if reset else getattr(self, '_q_offset', 0)
+
+        def _query():
+            where = "" if cat == "__all__" else "WHERE category=?"
+            args = [] if cat == "__all__" else [cat]
+            rows = self._safe_q(
+                f"SELECT * FROM questions {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                args + [PAGE_SIZE, offset])
+            cnt = self._safe_q(f"SELECT COUNT(*) AS c FROM questions {where}", args)
+            total = int(cnt[0]['c']) if cnt else 0
+            return rows or [], total
+
+        rows, total = await asyncio.to_thread(_query)
+        if reset:
+            self._q_rows = []
+        else:
+            self._q_rows = getattr(self, '_q_rows', [])
+        self._q_rows.extend(rows)
+        self._q_offset = offset + len(rows)
+
         tiles = []
-        for r in rows or []:
+        for r in self._q_rows:
             qid = r.get('id')
             qtext = (r.get('question') or '')[:40]
             cat_name = r.get('category', '未分类')
@@ -128,6 +148,13 @@ class GuoxueManagementTab(AdminBaseTab):
             ))
         if not tiles:
             tiles.append(self._empty("暂无题目"))
+        elif self._q_offset < total:
+            # 以前固定 LIMIT 50，题目超过 50 条后旧题在 App 里根本翻不到
+            tiles.append(ft.Row([
+                ft.TextButton(f"加载更多（已显示 {self._q_offset}/{total}）",
+                              icon=ft.Icons.EXPAND_MORE,
+                              on_click=lambda e: self.page.run_task(self._fetch_questions)),
+            ], alignment=ft.MainAxisAlignment.CENTER))
         self._q_list_full.controls = tiles
         try:
             self.page.update()

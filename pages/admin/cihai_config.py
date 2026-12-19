@@ -194,15 +194,52 @@ class CihaiConfigTab(AdminBaseTab):
                 border=ft.border.all(0.5, th["border"]), padding=2,
             ))
 
-        def on_submit():
+        async def on_submit():
             try:
-                mode_id = int(mode_tf.value or 0)
-                study_time = float(study_tf.value or 2.5)
-                answer_duration = float(answer_tf.value or 3.8)
-                counts = {t_en: int(tf.value or 0) for t_en, tf in count_fields.items()}
+                def _num(tf, label, default):
+                    raw = (tf.value or '').strip()
+                    if not raw:
+                        return default
+                    try:
+                        v = float(raw)
+                    except ValueError:
+                        raise ValueError(f"{label}必须是数字")
+                    if v <= 0 or v > 3600:
+                        raise ValueError(f"{label}必须在 0～3600 秒之间")
+                    return v
+
+                mode_txt = (mode_tf.value or '').strip()
+                if not mode_txt.isdigit() or int(mode_txt) <= 0:
+                    raise ValueError("模式ID必须是大于 0 的整数")
+                mode_id = int(mode_txt)
+                study_time = _num(study_tf, "背诵时间", 2.5)
+                answer_duration = _num(answer_tf, "答题时间", 3.8)
+
+                counts = {}
+                for t_en, tf in count_fields.items():
+                    raw = (tf.value or '').strip() or '0'
+                    if not raw.isdigit():
+                        raise ValueError(f"{TYPE_MAP[t_en]}数量必须是非负整数")
+                    v = int(raw)
+                    avail = int(self._material_count_cache.get(t_en, 0) or 0)
+                    if v > avail:
+                        raise ValueError(
+                            f"{TYPE_MAP[t_en]}数量 {v} 超过素材库现有 {avail} 条，请先到「辞海素材」补充")
+                    counts[t_en] = v
+                if sum(counts.values()) <= 0:
+                    raise ValueError("至少要设置一种类型的题目数量")
+
+                if not is_edit:
+                    dup = await asyncio.to_thread(
+                        self.db.fetch_one,
+                        "SELECT mode_id FROM chinese_mode_config WHERE mode_id=?", [mode_id])
+                    if dup:
+                        raise ValueError(f"模式 {mode_id} 已存在，请直接编辑那一条")
+
                 if is_edit:
                     before = {k: cfg.get(k) for k in ['mode_id', 'study_time', 'answer_duration'] + list(COUNT_FIELDS.values())}
-                    self.db.execute(
+                    await asyncio.to_thread(
+                        self.db.execute,
                         "UPDATE chinese_mode_config SET study_time=?, answer_duration=?, word_count=?, sentence_count=?, opening_count=?, ending_count=? WHERE mode_id=?",
                         [study_time, answer_duration, counts['word'], counts['sentence'],
                          counts['opening'], counts['ending'], mode_id])
@@ -211,7 +248,8 @@ class CihaiConfigTab(AdminBaseTab):
                                         details=f"模式{mode_id},背诵:{study_time}s,答题:{answer_duration}s",
                                         before_state=before, after_state=after)
                 else:
-                    self.db.execute(
+                    await asyncio.to_thread(
+                        self.db.execute,
                         "INSERT INTO chinese_mode_config (mode_id, study_time, answer_duration, word_count, sentence_count, opening_count, ending_count) VALUES (?,?,?,?,?,?,?)",
                         [mode_id, study_time, answer_duration, counts['word'], counts['sentence'],
                          counts['opening'], counts['ending']])
@@ -220,9 +258,14 @@ class CihaiConfigTab(AdminBaseTab):
                                         details=f"模式{mode_id},背诵:{study_time}s,答题:{answer_duration}s",
                                         after_state=after)
                 self.snack("已保存")
-                self.page.run_task(self._reload)
+                await self._reload()
+                return True
+            except ValueError as ex:
+                self.snack(str(ex))
+                return False
             except Exception as ex:
                 self.snack(f"保存失败: {ex}")
+                return False
 
         body = ft.Column([
             mode_tf, study_tf, answer_tf,
@@ -241,9 +284,20 @@ class CihaiConfigTab(AdminBaseTab):
                              success_msg="已删除", loading_msg="删除中...")
 
     async def _do_delete_config(self, cfg_id):
-        self.db.execute("DELETE FROM chinese_mode_config WHERE id=?", [cfg_id])
+        await asyncio.to_thread(
+            self.db.execute, "DELETE FROM chinese_mode_config WHERE id=?", [cfg_id])
         self._log_operation("delete_cihai_config", "chinese_mode_config", target_id=cfg_id)
         await self._reload()
+
+    async def _run_dialog_save(self, dlg, on_save):
+        """先保存、成功才关窗：校验或写库失败时保留用户已填内容。"""
+        try:
+            ok = await on_save()
+        except Exception as ex:
+            self.snack(f"保存失败: {ex}")
+            ok = False
+        if ok:
+            self._close_dialog(dlg)
 
     # ---------- 美化弹窗 ----------
     def _beauty_dialog(self, title, icon, icon_color, body, on_save, save_color):
@@ -260,7 +314,7 @@ class CihaiConfigTab(AdminBaseTab):
             actions=[
                 ft.TextButton("取消", on_click=lambda e: self._close_dialog(dlg),
                               style=ft.ButtonStyle(color="#6B7280")),
-                ft.ElevatedButton("保存", on_click=lambda e: (self._close_dialog(dlg), on_save()),
+                ft.ElevatedButton("保存", on_click=lambda e: self.page.run_task(self._run_dialog_save, dlg, on_save),
                     style=ft.ButtonStyle(bgcolor=save_color, color=ft.Colors.WHITE,
                         shape=ft.RoundedRectangleBorder(radius=8),
                         padding=ft.padding.symmetric(horizontal=20, vertical=8), elevation=2)),

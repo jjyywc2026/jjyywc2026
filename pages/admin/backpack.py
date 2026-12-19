@@ -107,7 +107,11 @@ class BackpackTab(AdminBaseTab):
                              success_msg="已移除", loading_msg="移除中...")
 
     async def _do_delete(self, user_id, item_id):
-        ok, msg = self.reward_svc.delete_backpack_item(user_id, item_id)
+        import asyncio
+        # 删物品要读现有数量、删行、写历史、查名称两次、发站内信：6 次云端往返，
+        # 直接跑会把 loading 卡住，放线程里执行
+        ok, msg = await asyncio.to_thread(
+            self.reward_svc.delete_backpack_item, user_id, item_id)
         if not ok:
             raise Exception(msg)
         await self._load_backpack(user_id)

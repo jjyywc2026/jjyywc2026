@@ -52,22 +52,22 @@ class ScoreHistoryTab(AdminBaseTab):
                         """SELECT sr.*, u.username,
                                   st.score_type as type_name,
                                   stn.type_name as sub_type_name
-                           FROM (SELECT * FROM score_record WHERE user_id=? ORDER BY score_time DESC LIMIT ?) sr
+                           FROM (SELECT * FROM score_record WHERE user_id=? ORDER BY score_time DESC, id DESC LIMIT ?) sr
                            LEFT JOIN users u ON sr.user_id=u.user_id
                            LEFT JOIN score_type st ON sr.score_type=st.type_id
                            LEFT JOIN score_type_name stn ON sr.score_name=stn.id
-                           ORDER BY sr.score_time DESC""",
+                           ORDER BY sr.score_time DESC, sr.id DESC""",
                         [user_id, limit]), None
                 else:
                     return self.db.fetch_all(
                         """SELECT sr.*, u.username,
                                   st.score_type as type_name,
                                   stn.type_name as sub_type_name
-                           FROM (SELECT * FROM score_record ORDER BY score_time DESC LIMIT ?) sr
+                           FROM (SELECT * FROM score_record ORDER BY score_time DESC, id DESC LIMIT ?) sr
                            LEFT JOIN users u ON sr.user_id=u.user_id
                            LEFT JOIN score_type st ON sr.score_type=st.type_id
                            LEFT JOIN score_type_name stn ON sr.score_name=stn.id
-                           ORDER BY sr.score_time DESC""",
+                           ORDER BY sr.score_time DESC, sr.id DESC""",
                         [limit]), None
             except Exception as e:
                 return None, str(e)
@@ -98,22 +98,22 @@ class ScoreHistoryTab(AdminBaseTab):
                         """SELECT sr.*, u.username,
                                   st.score_type as type_name,
                                   stn.type_name as sub_type_name
-                           FROM (SELECT * FROM score_record WHERE user_id=? ORDER BY score_time DESC LIMIT ? OFFSET ?) sr
+                           FROM (SELECT * FROM score_record WHERE user_id=? ORDER BY score_time DESC, id DESC LIMIT ? OFFSET ?) sr
                            LEFT JOIN users u ON sr.user_id=u.user_id
                            LEFT JOIN score_type st ON sr.score_type=st.type_id
                            LEFT JOIN score_type_name stn ON sr.score_name=stn.id
-                           ORDER BY sr.score_time DESC""",
+                           ORDER BY sr.score_time DESC, sr.id DESC""",
                         [user_id, PAGE_SIZE, offset]), None
                 else:
                     return self.db.fetch_all(
                         """SELECT sr.*, u.username,
                                   st.score_type as type_name,
                                   stn.type_name as sub_type_name
-                           FROM (SELECT * FROM score_record ORDER BY score_time DESC LIMIT ? OFFSET ?) sr
+                           FROM (SELECT * FROM score_record ORDER BY score_time DESC, id DESC LIMIT ? OFFSET ?) sr
                            LEFT JOIN users u ON sr.user_id=u.user_id
                            LEFT JOIN score_type st ON sr.score_type=st.type_id
                            LEFT JOIN score_type_name stn ON sr.score_name=stn.id
-                           ORDER BY sr.score_time DESC""",
+                           ORDER BY sr.score_time DESC, sr.id DESC""",
                         [PAGE_SIZE, offset]), None
             except Exception as e:
                 return None, str(e)

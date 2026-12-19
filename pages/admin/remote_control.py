@@ -706,7 +706,8 @@ class RemoteControlTab(AdminBaseTab):
 
     async def _do_send(self, cmd, name, target_id, machine_id=""):
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.db.execute(
+        await asyncio.to_thread(
+            self.db.execute,
             "INSERT INTO control_commands (command, created_at, processed, user_id, machine_id) VALUES (?, ?, 0, ?, ?)",
             (cmd, now, target_id, machine_id or ""))
         self._log_operation("remote_control", "control_commands",

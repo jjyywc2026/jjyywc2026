@@ -99,11 +99,11 @@ class OperationHistoryTab(AdminBaseTab):
         sql = f"""SELECT ioh.*, u.username,
                          i.name as item_name, i.quality as item_quality, i.category as item_category,
                          ti.name as target_item_name, ti.quality as target_quality, ti.category as target_category
-                  FROM (SELECT * FROM item_operation_history {where} ORDER BY operation_time DESC {limit_clause}) ioh
+                  FROM (SELECT * FROM item_operation_history {where} ORDER BY operation_time DESC, operation_id DESC {limit_clause}) ioh
                   LEFT JOIN users u ON ioh.user_id=u.user_id
                   LEFT JOIN items i ON ioh.item_id=i.id
                   LEFT JOIN items ti ON ioh.target_item_id=ti.id
-                  ORDER BY ioh.operation_time DESC"""
+                  ORDER BY ioh.operation_time DESC, ioh.operation_id DESC"""
         return sql, params
 
     def _fetch_drop_records(self, main_rows, user_id=None):

@@ -48,11 +48,41 @@ class HeatmapPage:
     # 数据（对接数据库）
     # ============================================================
     def _query_uid(self):
-        """获取实际查询用的 user_id"""
-        return self.selected_user_id if self.selected_user_id is not None else self.user_data.get('id')
+        """只认显式选中的用户；“全部用户”不自动回退到登录用户"""
+        return self.selected_user_id
+
+    def _daily_consistent(self, uid):
+        """日聚合表是否可用：只校验“没缺数”，不要求与作答表完全相等。
+
+        user_word_daily.attempts 记的是提交次数（同一题重试会累加），
+        words_answer_records 记的是题数，天然 attempts >= 题数。
+        旧逻辑要求两者相等，正常用户也会恒为 False，白白回退去扫 17 万行作答表。
+        """
+        try:
+            drow = self.db.fetch_one(
+                "SELECT COALESCE(SUM(attempts),0) as attempts, MAX(day) as last_day "
+                "FROM user_word_daily WHERE user_id=?", [uid]
+            )
+            rrow = self.db.fetch_one(
+                "SELECT COUNT(*) as cnt, MAX(substr(answer_time,1,10)) as last_day "
+                "FROM words_answer_records WHERE user_id=?", [uid]
+            )
+            daily_total = int(drow['attempts'] or 0) if drow else 0
+            record_total = int(rrow['cnt'] or 0) if rrow else 0
+            daily_last = str(drow['last_day'] or '') if drow else ''
+            record_last = str(rrow['last_day'] or '') if rrow else ''
+            # 日表条数少于题数 = 日表缺数据；日表最后一天落后 = 没同步到今天。
+            ok = (daily_total >= record_total and daily_last >= record_last)
+            if not ok:
+                print(f"[heatmap] 日聚合缺数 user={uid}: "
+                      f"daily={daily_total}/{daily_last}, records={record_total}/{record_last}，回退作答表")
+            return ok
+        except Exception as e:
+            print(f"[heatmap] 日聚合自检失败，回退作答表: {e}")
+            return False
 
     def _get_daily_data(self, year):
-        """从 words_answer_records 按日聚合学习次数，带年份缓存（5分钟TTL）"""
+        """按天聚合学习次数：优先 user_word_daily，不一致时回退 words_answer_records"""
         now = time.time()
         if year in self._daily_cache:
             ts, data = self._daily_cache[year]
@@ -61,29 +91,33 @@ class HeatmapPage:
 
         uid = self._query_uid()
         data = {}
+        if uid is None:
+            self._daily_cache[year] = (now, data)
+            return data
+
         try:
-            if uid is None:
-                # 管理员查看全部用户：聚合所有用户
+            use_daily = self._daily_consistent(uid)
+            if use_daily:
                 rows = self.db.fetch_all(
-                    "SELECT DATE(answer_time) as d, COUNT(*) as cnt "
-                    "FROM words_answer_records "
-                    "WHERE strftime('%Y', answer_time) = ? "
-                    "GROUP BY DATE(answer_time) ORDER BY d",
-                    [str(year)]
+                    "SELECT day, SUM(attempts) as cnt FROM user_word_daily "
+                    "WHERE user_id=? AND day>=? AND day<=? "
+                    "GROUP BY day ORDER BY day",
+                    [uid, f"{year}-01-01", f"{year}-12-31"]
                 )
             else:
                 rows = self.db.fetch_all(
-                    "SELECT DATE(answer_time) as d, COUNT(*) as cnt "
+                    "SELECT substr(answer_time,1,10) as d, COUNT(*) as cnt "
                     "FROM words_answer_records "
-                    "WHERE user_id = ? AND strftime('%Y', answer_time) = ? "
-                    "GROUP BY DATE(answer_time) ORDER BY d",
+                    "WHERE user_id = ? AND substr(answer_time,1,4) = ? "
+                    "GROUP BY substr(answer_time,1,10) ORDER BY d",
                     [uid, str(year)]
                 )
             today = datetime.date.today()
             for r in rows:
-                d = datetime.date.fromisoformat(r['d'])
+                key = r['day'] if use_daily else r['d']
+                d = datetime.date.fromisoformat(str(key)[:10])
                 if d <= today:
-                    data[d] = int(r['cnt'])
+                    data[d] = int(r['cnt'] or 0)
         except Exception as e:
             print(f"[heatmap] 日数据加载失败: {e}")
 
@@ -110,6 +144,8 @@ class HeatmapPage:
 
     def _get_monthly_data(self, year):
         daily = self._get_daily_data(year)
+        if not daily:
+            return []
         result = []
         for m in range(1, 13):
             dates = [d for d in daily if d.month == m]
@@ -347,16 +383,27 @@ class HeatmapPage:
         return ft.Row(children, alignment=ft.MainAxisAlignment.CENTER, spacing=5)
 
     def _empty(self):
+        if self.selected_user_id is None:
+            title = "请先选择具体用户"
+            sub = "“全部用户”不汇总个人学习数据，也不会自动切换到登录用户"
+            icon = ft.Icons.PERSON_SEARCH
+        else:
+            title = "暂无数据"
+            sub = "当前范围内还没有学习记录"
+            icon = ft.Icons.INBOX
         return ft.Container(
             content=ft.Column([
-                ft.Icon(ft.Icons.INBOX, size=48, color=_C.TEXT_LT),
-                ft.Text("暂无数据", size=14, color=_C.TEXT_SEC),
+                ft.Icon(icon, size=48, color=_C.TEXT_LT),
+                ft.Text(title, size=15, color=_C.TEXT, weight=ft.FontWeight.BOLD),
+                ft.Text(sub, size=11, color=_C.TEXT_SEC, text_align=ft.TextAlign.CENTER),
             ], alignment=ft.MainAxisAlignment.CENTER,
                horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
             expand=True, alignment=ft.alignment.center,
         )
 
     def _build_chart(self):
+        if self.selected_user_id is None:
+            return self._empty()
         if self.view_mode == 'day':
             return self._build_day_view()
         if self.view_mode == 'week':

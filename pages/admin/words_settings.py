@@ -411,8 +411,13 @@ class WordsSettingsTab(AdminBaseTab):
                 for g in grades])
         vol_dd = ft.Dropdown(label="册别", border_radius=8, expand=True, options=[])
         unit_dd = ft.Dropdown(label="单元(可选)", border_radius=8, expand=True, options=[])
+        # 桌面端 db_module._get_user_practice_controls 是 WHERE user_id = ? 精确取，
+        # 没有任何「全部用户(0)」回落，所以 0 只能是历史脏数据，不能做可选项。
+        user_opts = [_make_opt(u['user_id'], u['username']) for u in users]
+        if is_edit and int(rg.get('user_id') or 0) <= 0:
+            user_opts.insert(0, _make_opt("0", "全部用户（桌面端不读取）"))
         user_dd = ft.Dropdown(label="用户", border_radius=8, expand=True,
-            options=[_make_opt("0", "全部用户")] + [_make_opt(u['user_id'], u['username']) for u in users])
+            options=user_opts)
         enabled_dd = ft.Dropdown(label="启用", border_radius=8, expand=True,
             options=[_make_opt("1", "启用"), _make_opt("0", "禁用")])
 
@@ -456,7 +461,7 @@ class WordsSettingsTab(AdminBaseTab):
                 for v in valid_vols]
             # 编辑回显：如果原册别被过滤，保留并标注
             if preserve_value and not any(str(o.key) == str(preserve_value) for o in vol_dd.options):
-                vol_dd.options.insert(0, _make_opt(preserve_value, f"原册别(已无单词)"))
+                vol_dd.options.insert(0, _make_opt(preserve_value, "原册别(已无单词)"))
                 vol_dd.value = str(preserve_value)
             else:
                 vol_dd.value = vol_dd.options[0].key if vol_dd.options else None
@@ -512,7 +517,7 @@ class WordsSettingsTab(AdminBaseTab):
             unit_dd.value = str(rg.get('unit_id', 0) or 0)
             enabled_dd.value = "1" if rg.get('enabled', 1) else "0"
         else:
-            user_dd.value = "0"
+            user_dd.value = str(users[0]['user_id']) if users else None
             enabled_dd.value = "1"
             if grades:
                 # 新增时默认选第一个有数据的年级
@@ -525,6 +530,9 @@ class WordsSettingsTab(AdminBaseTab):
         def do_submit(e):
             try:
                 uid = int(user_dd.value or 0)
+                if uid <= 0:
+                    self.snack("请选择具体用户：桌面端按用户ID精确读取练习范围，「全部用户」不会生效")
+                    return
                 gid = int(grade_dd.value or 0)
                 vid = int(vol_dd.value or 0)
                 unit_id = int(unit_dd.value or 0)
@@ -532,6 +540,23 @@ class WordsSettingsTab(AdminBaseTab):
                 enabled = 1 if enabled_dd.value == "1" else 0
                 if not gid or not vid:
                     self.snack("请选择年级和册别")
+                    return
+                # 查重：同一用户+年级+册别+单元只能有一条，否则列表出现重复行、
+                # 桌面端按其中一条判定时会与另一条冲突
+                if is_edit:
+                    dup = self.db.fetch_one(
+                        "SELECT control_id FROM practice_control "
+                        "WHERE user_id=? AND grade_id=? AND volume_id=? "
+                        "AND IFNULL(unit_id,0)=IFNULL(?,0) AND control_id<>?",
+                        [uid, gid, vid, unit_id, rg['control_id']])
+                else:
+                    dup = self.db.fetch_one(
+                        "SELECT control_id FROM practice_control "
+                        "WHERE user_id=? AND grade_id=? AND volume_id=? "
+                        "AND IFNULL(unit_id,0)=IFNULL(?,0)",
+                        [uid, gid, vid, unit_id])
+                if dup:
+                    self.snack("已存在相同范围（同一用户+年级+册别+单元），请直接编辑那一条")
                     return
                 if is_edit:
                     self.db.execute(

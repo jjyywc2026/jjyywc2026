@@ -13,17 +13,13 @@ class EnglishPage:
         self.user_data = user_data
         self.is_admin = user_data.get('type') == "admin"
         self.loading = page.loading_overlay
-        self.db = page._db
+        self.db = page._local_db
 
         # 过滤器状态（用于概览和用户切换）— 优先读全局page.selected_user_id
         global_uid = getattr(page, 'selected_user_id', None)
         if self.is_admin:
-            if global_uid is not None:
-                self.selected_user_id = global_uid
-            elif filter_state:
-                self.selected_user_id = filter_state.get('selected_user_id', user_data.get('id'))
-            else:
-                self.selected_user_id = user_data.get('id')
+            # “全部用户” = 未显式选择，不再自动回退到登录的管理员账号
+            self.selected_user_id = self._effective_uid(global_uid, filter_state)
             self.selected_grade = (filter_state or {}).get('selected_grade', '全部')
         else:
             self.selected_user_id = user_data.get('id')
@@ -50,6 +46,18 @@ class EnglishPage:
         self._data_loaded = False
         self._user_list = []
         self._user_name_ref = None
+
+    def _effective_uid(self, global_uid, filter_state=None):
+        """管理员选择用户：显式选择优先；否则 None（全部用户需手动选择）"""
+        if not self.is_admin:
+            return self.user_data.get('id')
+        state = filter_state if filter_state is not None else self.user_data.get('home_filter', {})
+        if state.get('user_selected'):
+            return state.get('selected_user_id')
+        own_id = self.user_data.get('id')
+        if global_uid is not None and global_uid != own_id:
+            return global_uid
+        return None
 
     def _load_users(self):
         if self.is_admin:
@@ -100,6 +108,9 @@ class EnglishPage:
     def _select_user(self, user_id):
         self.selected_user_id = user_id
         self.page.selected_user_id = user_id  # 全局联动
+        self.user_data.setdefault('home_filter', {})
+        self.user_data['home_filter']['selected_user_id'] = user_id
+        self.user_data['home_filter']['user_selected'] = True
         for o in list(self.page.overlay):
             if isinstance(o, ft.BottomSheet):
                 self.page.close(o)
@@ -174,7 +185,7 @@ class EnglishPage:
     def _on_refresh(self, e=None):
         """手动刷新：同步全局user_id+清缓存+重新加载"""
         # 重新从全局读取，确保最新
-        global_uid = getattr(self.page, 'selected_user_id', None)
+        global_uid = self._effective_uid(getattr(self.page, 'selected_user_id', None))
         self.selected_user_id = global_uid
         self.overview.selected_user_id = global_uid
         self.heatmap.selected_user_id = global_uid
@@ -204,6 +215,9 @@ class EnglishPage:
     def _on_user_changed(self, user_id):
         """用户切换：清缓存+更新子页面user_id+直接run_task（与国学_on_refresh同款模式）"""
         self.selected_user_id = user_id
+        self.user_data.setdefault('home_filter', {})
+        self.user_data['home_filter']['selected_user_id'] = user_id
+        self.user_data['home_filter']['user_selected'] = True
         clear_score_cache(user_id)
         self.overview.selected_user_id = user_id
         self.overview._data_cache = None

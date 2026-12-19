@@ -46,6 +46,11 @@ class ItemManagementTab(AdminBaseTab):
         super().__init__(page)
         self._list_view = None
         self._search_tf = None
+        # 分类/品质缓存：打开编辑弹窗时不再临时查云端（原来两次 fetch 会卡住主线程）
+        self._categories = []
+        self._qualities = []
+        self._default_categories = ["普通", "钥匙", "礼包", "材料", "消耗品", "装备", "特殊卡片"]
+        self._default_qualities = ["普通", "高级", "稀有", "史诗", "传奇", "神秘"]
 
     def build(self):
         search_row, self._search_tf = self._search_bar("搜索物品", "输入物品名称或ID", self._do_search)
@@ -90,6 +95,15 @@ class ItemManagementTab(AdminBaseTab):
         if err:
             self.snack(f"加载失败: {err}")
             return
+        # 顺手缓存分类/品质，供编辑弹窗直接使用（只在全量列表时刷新，避免被搜索结果覆盖）
+        if not (keyword and keyword.strip()):
+            try:
+                self._categories = sorted({str(r.get('category')).strip()
+                                           for r in (rows or []) if r.get('category')})
+                self._qualities = sorted({str(r.get('quality')).strip()
+                                          for r in (rows or []) if r.get('quality')})
+            except Exception:
+                pass
         tiles = []
         import os
         assets_dir = getattr(self.page, 'assets_dir', '') or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'assets')
@@ -159,22 +173,16 @@ class ItemManagementTab(AdminBaseTab):
 
     def _open_form(self, item):
         is_edit = item is not None
-        # 分类从数据库获取（去重）
-        try:
-            cat_rows = self.db.fetch_all("SELECT DISTINCT category FROM items WHERE category IS NOT NULL AND category != '' ORDER BY category")
-            categories = [r['category'] for r in (cat_rows or [])]
-        except Exception:
-            categories = []
-        # 兜底常用分类
-        for c in ["普通", "钥匙", "礼包", "材料", "消耗品", "装备", "特殊卡片"]:
+        # 分类/品质用列表页缓存，避免在这里同步查云端卡住弹窗
+        categories = list(self._categories) or []
+        for c in self._default_categories:
             if c not in categories:
                 categories.append(c)
-        # 品质从数据库获取（去重）
-        try:
-            q_rows = self.db.fetch_all("SELECT DISTINCT quality FROM items WHERE quality IS NOT NULL AND quality != '' ORDER BY quality")
-            qualities = [r['quality'] for r in (q_rows or [])]
-        except Exception:
-            qualities = ["普通", "高级", "稀有", "史诗", "传奇", "神秘"]
+        qualities = list(self._qualities) or list(self._default_qualities)
+        if is_edit and item.get('category') and item['category'] not in categories:
+            categories.append(item['category'])
+        if is_edit and item.get('quality') and item['quality'] not in qualities:
+            qualities.append(item['quality'])
 
         fields = [
             ("物品名称", "name", item.get('name') if is_edit else "", "text"),
@@ -197,8 +205,18 @@ class ItemManagementTab(AdminBaseTab):
                 category = data['category'] or "普通"
                 quality = data['quality'] or "普通"
                 image_id = (data.get('image_id') or "").strip()
-                value = int(data['value'] or 0)
-                max_stack = int(data['max_stack'] or 99)
+                try:
+                    value = int(str(data['value']).strip() or 0)
+                    max_stack = int(str(data['max_stack']).strip() or 99)
+                except (TypeError, ValueError):
+                    self.snack("价值 / 最大堆叠必须填整数")
+                    return
+                if value < 0:
+                    self.snack("价值不能为负数")
+                    return
+                if max_stack < 1:
+                    self.snack("最大堆叠至少为 1，否则物品无法获得")
+                    return
                 desc = data['description'] or ""
                 if is_edit:
                     self.db.execute(
@@ -235,6 +253,25 @@ class ItemManagementTab(AdminBaseTab):
             success_msg="已删除", loading_msg="删除中...")
 
     async def _do_delete(self, item_id):
+        # 删除前检查引用：否则用户背包、礼包奖池里会留下指向不存在物品的孤儿记录
+        n_used = n_gift = 0
+        try:
+            row = self.db.fetch_one(
+                "SELECT COUNT(*) AS c FROM user_items WHERE item_id=?", [item_id]) or {}
+            n_used = int(row.get('c') or 0)
+        except Exception:
+            pass
+        try:
+            row = self.db.fetch_one(
+                "SELECT COUNT(*) AS c FROM gift_pack_rules WHERE gift_item_id=? OR drop_item_id=?",
+                [item_id, item_id]) or {}
+            n_gift = int(row.get('c') or 0)
+        except Exception:
+            pass
+        if n_used or n_gift:
+            raise Exception(
+                f"该物品仍被 {n_used} 条用户背包记录、{n_gift} 条礼包规则引用；"
+                f"请先在背包/礼包配置里清理，或把物品下架而不是删除")
         self.db.execute("DELETE FROM items WHERE id=?", [item_id])
         self._log_operation("delete_item", "item", target_id=item_id)
         await self._load_items()

@@ -1,6 +1,7 @@
 # pages/word_ranking.py
 import flet as ft
 import time
+from pages.word_scoring import load_user_tiers, load_user_tier_details, STATUS_LABELS
 
 # 品质/状态颜色
 _C = {
@@ -33,7 +34,7 @@ class WordRankingPage:
         self.user_data = user_data
         self.db = page._local_db   # 走本地副本
         self.is_admin = user_data.get('type') == 'admin'
-        self.selected_user_id = selected_user_id or user_data.get('id')
+        self.selected_user_id = selected_user_id
         self._sort_mode = 'answers'
         self._data_cache = None
         self._cache_time = 0
@@ -53,12 +54,18 @@ class WordRankingPage:
         return self.selected_user_id
 
     def _load_data(self, force=False):
-        """加载所有单词统计数据（5分钟缓存）"""
+        """加载所有单词统计数据（5分钟缓存）；档位读 user_words，排行仍走作答表"""
         now = time.time()
         if not force and self._data_cache and now - self._cache_time < self._cache_ttl:
             return self._data_cache
         uid = self._query_uid()
+        if uid is None:
+            self._data_cache = []
+            self._cache_time = now
+            return []
         try:
+            tiers = load_user_tiers(self.db, uid)
+            details = load_user_tier_details(self.db, uid)
             rows = self.db.fetch_all(
                 """SELECT w.word_id, w.word, w.pronunciation, w.meaning, w.example_sentences,
                           COUNT(*) as total_answers,
@@ -76,6 +83,8 @@ class WordRankingPage:
                 total = int(r['total_answers'] or 0)
                 correct = int(r['correct_count'] or 0)
                 acc = (correct / total * 100) if total > 0 else 0
+                _, status = tiers.get(int(r['word_id']), (0.0, 'unmastered'))
+                det = details.get(int(r['word_id'])) or {}
                 data.append({
                     'word_id': r['word_id'],
                     'word': r['word'],
@@ -88,6 +97,14 @@ class WordRankingPage:
                     'accuracy': acc,
                     'avg_duration': float(r['avg_duration'] or 0),
                     'last_answer': r.get('last_answer') or '',
+                    'status': status,
+                    'status_label': STATUS_LABELS.get(status, '陌生词'),
+                    'mastery_score': float(det.get('score') or 0.0),
+                    'tier_a': float(det.get('tier_a') or 0.0),
+                    'tier_gap': int(det.get('gap') or 0),
+                    'next_check': str(det.get('next_check') or ''),
+                    'consecutive_fail': int(det.get('fail') or 0),
+                    'detail_ready': bool(det.get('detail_ready')),
                 })
             self._data_cache = data
             self._cache_time = now
@@ -140,6 +157,22 @@ class WordRankingPage:
 
     def _render(self):
         """完整重渲染（重置分页）"""
+        if self.selected_user_id is None:
+            self._body.content = ft.Column([
+                ft.Container(height=60),
+                ft.Icon(ft.Icons.PERSON_SEARCH, size=52, color=ft.Colors.GREY_400),
+                ft.Text("请先选择具体用户", size=16, weight=ft.FontWeight.BOLD,
+                        color=_C['TEXT']),
+                ft.Text("“全部用户”不汇总个人单词排行，也不会自动切换到登录用户",
+                        size=11, color=_C['SUB'], text_align=ft.TextAlign.CENTER),
+            ], alignment=ft.MainAxisAlignment.CENTER,
+               horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=10,
+               expand=True)
+            try:
+                self.page.update()
+            except Exception:
+                pass
+            return
         weak = self._get_weak()
         self._weak_loaded = min(20, len(weak))
         self._weak_has_more = len(weak) > 20
@@ -208,6 +241,25 @@ class WordRankingPage:
         self._sort_mode = mode
         self._rebuild()
 
+    def _status_badge(self, w):
+        """掌握档位徽章：直接用学生端最新算法写库的五档，不再按正确率猜“精通”"""
+        status = w.get('status', 'unmastered')
+        label = w.get('status_label') or STATUS_LABELS.get(status, '陌生词')
+        colors = {
+            'expert': ft.Colors.GREEN_800,
+            'mastered': ft.Colors.GREEN_600,
+            'learning': ft.Colors.BLUE_600,
+            'review': ft.Colors.ORANGE_600,
+            'unmastered': ft.Colors.RED_500,
+        }
+        return ft.Container(
+            content=ft.Text(label, size=8, color=ft.Colors.WHITE,
+                            weight=ft.FontWeight.W_700),
+            bgcolor=colors.get(status, ft.Colors.GREY_500),
+            border_radius=6,
+            padding=ft.padding.symmetric(horizontal=5, vertical=1),
+        )
+
     def _rank_tile(self, rank, w):
         # 排名颜色
         if rank == 1:
@@ -226,24 +278,8 @@ class WordRankingPage:
         acc_color = _C['GREEN'] if w['accuracy'] >= 80 else (_C['ORANGE'] if w['accuracy'] >= 60 else _C['RED'])
         bar_w = min(w['accuracy'], 100)
 
-        # 小标签
-        tags = []
-        if w['accuracy'] >= 90:
-            tags.append(ft.Container(content=ft.Text("精通", size=8, color=ft.Colors.WHITE, weight=ft.FontWeight.W_700),
-                                     bgcolor=ft.Colors.GREEN_600, border_radius=6,
-                                     padding=ft.padding.symmetric(horizontal=5, vertical=1)))
-        elif w['accuracy'] >= 70:
-            tags.append(ft.Container(content=ft.Text("熟练", size=8, color=ft.Colors.WHITE, weight=ft.FontWeight.W_700),
-                                     bgcolor=ft.Colors.TEAL_500, border_radius=6,
-                                     padding=ft.padding.symmetric(horizontal=5, vertical=1)))
-        elif w['accuracy'] >= 50:
-            tags.append(ft.Container(content=ft.Text("一般", size=8, color=ft.Colors.WHITE, weight=ft.FontWeight.W_700),
-                                     bgcolor=ft.Colors.ORANGE_500, border_radius=6,
-                                     padding=ft.padding.symmetric(horizontal=5, vertical=1)))
-        else:
-            tags.append(ft.Container(content=ft.Text("薄弱", size=8, color=ft.Colors.WHITE, weight=ft.FontWeight.W_700),
-                                     bgcolor=ft.Colors.RED_500, border_radius=6,
-                                     padding=ft.padding.symmetric(horizontal=5, vertical=1)))
+        # 小标签：掌握档位优先，正确率只作为辅助信息
+        tags = [self._status_badge(w)]
         if w['total'] >= 50:
             tags.append(ft.Container(content=ft.Text("高频", size=8, color=ft.Colors.WHITE, weight=ft.FontWeight.W_700),
                                      bgcolor=ft.Colors.PURPLE_500, border_radius=6,
@@ -306,6 +342,7 @@ class WordRankingPage:
                     ft.Row([
                         ft.Text(w['word'], size=13, weight=ft.FontWeight.W_600, color=_C['TEXT'],
                                 no_wrap=True, expand=True),
+                        self._status_badge(w),
                         ft.Container(content=ft.Text(f"错{w['wrong']}次", size=8, color=ft.Colors.WHITE, weight=ft.FontWeight.W_700),
                                      bgcolor=ft.Colors.RED_500, border_radius=6,
                                      padding=ft.padding.symmetric(horizontal=5, vertical=1)),
@@ -378,9 +415,20 @@ class WordRankingPage:
             ], spacing=8),
             ft.Container(height=8),
             ft.Row([
+                self._stat_box("掌握档位", w.get('status_label', '陌生词'), _C['PRIMARY']),
                 self._stat_box("正确率", f"{w['accuracy']:.1f}%",
                                _C['GREEN'] if w['accuracy'] >= 80 else (_C['ORANGE'] if w['accuracy'] >= 60 else _C['RED'])),
                 self._stat_box("平均用时", f"{w['avg_duration']:.1f}秒", _C['ORANGE']),
+            ], spacing=8),
+            ft.Container(height=8),
+            ft.Row([
+                self._stat_box("掌握评分", f"{w.get('mastery_score', 0) * 100:.1f}分", _C['PRIMARY']),
+                self._stat_box("加权正确率",
+                               f"{w.get('tier_a', 0) * 100:.0f}%" if w.get('detail_ready') else "—",
+                               _C['GREEN']),
+                self._stat_box("下次复核",
+                               (w.get('next_check') or '—')[:10] if w.get('detail_ready') else "—",
+                               _C['SUB']),
             ], spacing=8),
             ft.Container(height=8),
             ft.Text(f"最近答题: {w['last_answer'] or '无记录'}", size=11, color=_C['SUB']),

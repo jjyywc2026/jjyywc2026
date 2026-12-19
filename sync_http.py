@@ -12,11 +12,49 @@ LOCAL_DB_NAME = "local_cache.db"
 SYNC_STATE_FILE = "sync_state.json"
 SCHEMA_CACHE_FILE = "schema_cache.json"
 SCHEMA_CACHE_TTL_HOURS = 24  # 表结构缓存24小时
+SCHEMA_CACHE_VERSION = 4     # 代码升级/云端字段变更后用于主动失效旧缓存
+                             # v4: user_words 新增五档算法字段(tier_a/tier_gap/next_check_at/...)
+
+# 新表只同步云端真实字段；这些同步辅助字段不应出现在本地新表中
+NEW_SYNC_TABLES = ("user_words", "user_word_daily", "user_study_days", "user_stats",
+                   "user_word_totals", "user_daily_activity")
+SYNC_META_COLUMNS = {"updated_at", "last_sync", "sync_time", "sync_at", "synced_at"}
+
+# 云端为 id 主键但业务上仍需唯一的键，本地必须同步建唯一索引
+SYNC_UNIQUE_KEYS = {
+    "user_word_daily": (("user_id", "word_id", "day"),),
+    "user_study_days": (("user_id", "day"),),
+    "user_stats": (("user_id",),),
+    "user_word_totals": (("user_id", "word_id"),),
+    "user_daily_activity": (("user_id", "day"),),
+    # user_words 改增量同步后必须按 (user_id, word_id) 去重，否则每轮都会插新行
+    "user_words": (("user_id", "word_id"),),
+}
+
+# 只同步 APP 真正读取的列：words_answer_records 是全库最大表（17 万行），
+# 下面 5 列全项目无人读取，裁掉后首次全量实测 6838KB -> 4671KB（压缩后，省 32%）。
+# 未用列：question_uid / attempt_count / wrong_attempts / is_timeout / end_reason
+# record_id 是主键必须保留，否则增量写入会无法覆盖旧行。
+SYNC_COLUMN_SUBSET = {
+    "words_answer_records": (
+        "record_id", "user_id", "word_id", "answer_time",
+        "is_correct", "duration", "used_clue",
+    ),
+}
 
 # 全量同步表（数据量小，覆盖式）
-FULL_TABLES = ["users", "grades", "volumes", "units", "test_config"]
+# user_stats / user_study_days 很小（514 行约 4KB），每次覆盖最省事
+FULL_TABLES = ["users", "grades", "volumes", "units", "user_stats", "user_study_days"]
+
+# 派生诊断表：APP 页面一张都不读，只是算法诊断/核对用。
+# 实测每次同步占 79KB（user_word_totals 64KB + user_daily_activity 15KB），
+# 改成首次/重建或超过 7 天才拉一次。
+DIAG_TABLES = ["user_word_totals", "user_daily_activity"]
+DIAG_REFRESH_DAYS = 7
 
 # 时间戳增量同步表: 表名 -> 时间戳字段
+# user_words 没有 updated_at，用五档算法的判定时间 tier_eval_upto 做增量；
+# NULL 表示该词从未参与判定（内容不会变），由每周整表校准兜底。
 INCR_TABLES = {
     "questions": "created_at",
     "words": "updated_at",
@@ -25,9 +63,14 @@ INCR_TABLES = {
     "user_chinese_culture_questions_history": "date",
     "user_chinese_culture_answer_summary": "last_answer_time",
     "chinese_sentences_history": "answer_time",
+    "user_word_daily": "day",
+    "user_words": "tier_eval_upto",
 }
 
-ALL_TABLES = FULL_TABLES + list(INCR_TABLES.keys())
+# 增量表每隔 N 天整表校准一次（补 NULL 时间戳的行 + 云端已删除的行）
+INCR_FULL_REFRESH_DAYS = {"user_words": 7}
+
+ALL_TABLES = FULL_TABLES + DIAG_TABLES + list(INCR_TABLES.keys())
 
 # 本地需要建的索引（加速统计页查询）
 LOCAL_INDEXES = [
@@ -46,6 +89,21 @@ LOCAL_INDEXES = [
     ("user_chinese_culture_answer_summary", "last_answer_time"),
     ("chinese_sentences_history", "answer_time"),
     ("chinese_sentences_history", "user_id"),
+    # 英语五档 / 日聚合 / 学习日 / 用户统计
+    ("user_word_daily", "user_id"),
+    ("user_word_daily", "word_id"),
+    ("user_word_daily", "day"),
+    ("user_words", "user_id"),
+    ("user_words", "word_id"),
+    ("user_words", "mastery_status"),
+    ("user_words", "next_check_at"),
+    ("user_study_days", "user_id"),
+    ("user_stats", "user_id"),
+    ("user_word_totals", "user_id"),
+    ("user_word_totals", "word_id"),
+    ("user_word_totals", "last_at"),
+    ("user_daily_activity", "user_id"),
+    ("user_daily_activity", "day"),
     # 管理后台大表时间索引（加速ORDER BY查询）
     ("score_record", "score_time"),
     ("score_record", "user_id"),
@@ -102,6 +160,9 @@ def _load_schema_cache():
     try:
         with open(_schema_cache_path(), "r", encoding="utf-8") as f:
             data = json.load(f)
+        if data.get("_version") != SCHEMA_CACHE_VERSION:
+            print("[sync] 表结构缓存版本已过期，重新拉取")
+            return None
         cached_at = data.get("_cached_at", "")
         if cached_at:
             dt = datetime.datetime.fromisoformat(cached_at)
@@ -112,10 +173,37 @@ def _load_schema_cache():
     return None
 
 
+# ---------- 公共小工具 ----------
+def _select_sql(table, where="", order=""):
+    """拼表查询：大表只取 APP 用到的列，其余表 SELECT *"""
+    cols = SYNC_COLUMN_SUBSET.get(table)
+    base = f'SELECT * FROM "{table}"' if not cols else (
+        "SELECT " + ",".join(f'"{c}"' for c in cols) + f' FROM "{table}"'
+    )
+    return " ".join(p for p in (base, where, order) if p)
+
+
+def _parse_ts(value):
+    """把 'YYYY-MM-DD HH:MM:SS' 解析成 datetime，失败返回 None"""
+    try:
+        return datetime.datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+def _days_since(value):
+    """距给定时间过了多少天；没记录/解析失败算很久以前"""
+    dt = _parse_ts(value) if value else None
+    if not dt:
+        return 99999.0
+    return (datetime.datetime.now() - dt).total_seconds() / 86400.0
+
+
 def _save_schema_cache(schemas):
     try:
         data = dict(schemas)
         data["_cached_at"] = datetime.datetime.now().isoformat()
+        data["_version"] = SCHEMA_CACHE_VERSION
         with open(_schema_cache_path(), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
     except Exception:
@@ -136,7 +224,7 @@ def _get_all_schemas(turso, force_refresh=False):
     """获取所有表结构，优先用缓存，缓存失效时批量请求（1次HTTP拉全部PRAGMA）"""
     if not force_refresh:
         cached = _load_schema_cache()
-        if cached and all(t in cached for t in ALL_TABLES):
+        if cached and set(cached.keys()) == set(ALL_TABLES):
             print(f"[sync] 表结构使用缓存（{len(cached)}张表）")
             return cached
     print(f"[sync] 批量获取 {len(ALL_TABLES)} 张表结构...")
@@ -166,30 +254,205 @@ def _get_all_schemas(turso, force_refresh=False):
 
 
 # ---------- 建表 / 索引 ----------
-def _create_table_local(conn, table, schema):
-    """建表 + 缺列自动ADD COLUMN（正确处理复合主键）"""
+def _create_table_sql(conn, table, schema):
+    """按云端 schema 建一张本地表"""
     cols = []
-    pk_cols = [name for name, ctype, pk in schema if pk]
+    pk_cols = [name for name, _ctype, pk in schema if pk]
     for name, ctype, pk in schema:
         col_def = f'"{name}" {ctype}'
         # 单列主键才在列定义里加 PRIMARY KEY；复合主键用表级约束
         if pk and len(pk_cols) == 1:
             col_def += " PRIMARY KEY"
         cols.append(col_def)
-    # 复合主键：加表级 PRIMARY KEY 约束
     if len(pk_cols) > 1:
         pk_str = ", ".join([f'"{c}"' for c in pk_cols])
         cols.append(f"PRIMARY KEY ({pk_str})")
-    conn.execute(f'CREATE TABLE IF NOT EXISTS "{table}" ({", ".join(cols)})')
+    conn.execute(f'CREATE TABLE "{table}" ({", ".join(cols)})')
+
+
+def _local_pk_names(conn, table):
+    return [
+        r[1]
+        for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+        if r[5]
+    ]
+
+
+def _rebuild_table_local(conn, table, schema):
+    """云端主键结构变化时重建本地表，保留旧数据中云端仍存在的业务列"""
+    tmp = f"__sync_rebuild_{table}"
+    conn.execute(f'DROP TABLE IF EXISTS "{tmp}"')
+    _create_table_sql(conn, tmp, schema)
+
+    old_info = {
+        r[1]: (r[2], r[5])
+        for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+    }
+    old_pk = [name for name, (_ctype, pk) in old_info.items() if pk]
+    cloud_pk = {name for name, _ctype, pk in schema if pk}
+    copy_cols = [
+        name for name, _ctype, _pk in schema
+        if name in old_info and name not in cloud_pk
+    ]
+    if copy_cols:
+        col_str = ", ".join([f'"{c}"' for c in copy_cols])
+        conn.execute(
+            f'INSERT INTO "{tmp}" ({col_str}) SELECT {col_str} FROM "{table}"'
+        )
+
+    conn.execute(f'DROP TABLE "{table}"')
+    conn.execute(f'ALTER TABLE "{tmp}" RENAME TO "{table}"')
+    print(f"[sync] {table}: 主键由 {old_pk} 改为 {list(cloud_pk)}，保留 {len(copy_cols)} 个旧业务列")
+
+
+def _ensure_unique_keys(conn, table):
+    """云端 UNIQUE 约束在本地用唯一索引补偿，防止增量 UPSERT 产生重复业务键"""
+    for cols in SYNC_UNIQUE_KEYS.get(table, ()):
+        idx_name = "ux_" + table + "_" + "_".join(cols)
+        col_str = ", ".join([f'"{c}"' for c in cols])
+        try:
+            conn.execute(
+                f'CREATE UNIQUE INDEX IF NOT EXISTS "{idx_name}" ON "{table}"({col_str})'
+            )
+        except Exception as e:
+            # 历史库可能已经有重复业务键（改动前是全量覆盖，没有唯一约束），
+            # 先去重再建索引，否则增量 UPSERT 会一直插重复行
+            print(f"[sync] {table}: 唯一索引 {cols} 创建失败({e})，尝试去重后重建")
+            try:
+                conn.execute(
+                    f'DELETE FROM "{table}" WHERE rowid NOT IN '
+                    f'(SELECT MAX(rowid) FROM "{table}" GROUP BY {col_str})'
+                )
+                conn.commit()
+                conn.execute(
+                    f'CREATE UNIQUE INDEX IF NOT EXISTS "{idx_name}" ON "{table}"({col_str})'
+                )
+                print(f"[sync] {table}: 去重后唯一索引已建立")
+            except Exception as e2:
+                print(f"[sync] {table}: 唯一索引重建仍失败: {e2}")
+
+
+def _create_table_local(conn, table, schema):
+    """建表 + 主键变化重建 + 缺列 ADD COLUMN；返回是否重建过"""
+    rebuilt = False
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        [table],
+    ).fetchone()
+    cloud_pk = [name for name, _ctype, pk in schema if pk]
+    if exists:
+        local_pk = _local_pk_names(conn, table)
+        if local_pk != cloud_pk:
+            print(f"[sync] {table}: 主键不同 云端={cloud_pk} 本地={local_pk}，重建本地表")
+            _rebuild_table_local(conn, table, schema)
+            rebuilt = True
+    else:
+        _create_table_sql(conn, table, schema)
+        # 新建的空表必须整表拉一次，否则增量只能补到最近几天的数据
+        print(f"[sync] {table}: 本地新建表，本轮整表拉取")
+        rebuilt = True
+
     # 对齐缺列
     try:
-        local_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()}
+        local_info = {
+            r[1]: (r[2], r[5])
+            for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+        }
+        local_cols = set(local_info)
+        cloud_cols = {name for name, _ctype, _pk in schema}
+        extra_cols = local_cols - cloud_cols
+        if extra_cols:
+            # 只告警不删除：可能是历史业务列或用户数据，不能为了“干净”自动 DROP
+            print(f"[sync] {table}: 本地存在云端没有的列 {sorted(extra_cols)}（保留，不自动删除）")
+        if table in NEW_SYNC_TABLES:
+            meta_cols = {c.lower() for c in cloud_cols} & SYNC_META_COLUMNS
+            if meta_cols:
+                print(f"[sync] {table}: 检测到同步辅助字段 {sorted(meta_cols)}，不是 APP 业务字段")
         for name, ctype, pk in schema:
-            if name not in local_cols and not pk:
+            if name in local_info:
+                local_type, local_pk = local_info[name]
+                if local_type and ctype and local_type.lower() != ctype.lower():
+                    print(f"[sync] {table}.{name}: 类型不同 云端={ctype} 本地={local_type}（SQLite 动态类型，保留本地）")
+                if pk and local_pk != pk:
+                    print(f"[sync] {table}.{name}: 主键标记不同 云端={pk} 本地={local_pk}")
+            elif pk:
+                print(f"[sync] {table}.{name}: 本地缺主键列，无法用 ADD COLUMN 自动补，需重建表")
+            else:
                 conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {ctype}')
                 print(f"[sync] {table}: 新增列 {name}")
     except Exception as e:
         print(f"[sync] {table}: 表结构对齐失败: {e}")
+    _ensure_unique_keys(conn, table)
+    return rebuilt
+
+
+def _refresh_table_schema(turso, conn, table, schemas):
+    """缓存里的字段落后于云端时，立即重查该表并补本地列"""
+    fresh = _get_table_schema(turso, table)
+    if fresh:
+        schemas[table] = fresh
+        _create_table_local(conn, table, fresh)
+        print(f"[sync] {table}: 云端字段已变化，已刷新表结构并补列")
+    return fresh
+
+
+def _align_schema_with_rows(turso, conn, table, rows, schema, schemas):
+    """SELECT * 返回了缓存 schema 没有的字段时，刷新 schema 后再写入，避免丢字段"""
+    if not rows or not schema:
+        return schema
+    row_cols = set(rows[0].keys())
+    schema_cols = {s[0] for s in schema}
+    missing = row_cols - schema_cols
+    if not missing:
+        return schema
+    print(f"[sync] {table}: 数据里出现未缓存字段 {sorted(missing)}，刷新表结构")
+    return _refresh_table_schema(turso, conn, table, schemas) or schema
+
+
+# ---------- 大表重试 ----------
+# 单次批量响应里，user_word_daily（7 万行）/ words_answer_records（17 万行）
+# 可能把 hrana 响应内存打满（Resource exhausted）导致整表被跳过。
+# 重试策略：已知大表的整表查询直接按年分片拉取；其余表先单表重试一次。
+_CHUNK_DATE_COL = {
+    "user_word_daily": "day",
+    "words_answer_records": "answer_time",
+}
+
+
+def _fetch_table_retry(turso, table, sql, args):
+    date_col = _CHUNK_DATE_COL.get(table)
+    is_full = " where " not in sql.lower()
+    # 已知大表的整表查询直接分片，避免再触发一次超大响应
+    if not (date_col and is_full):
+        try:
+            rows = turso.fetch_all(sql, args)
+            print(f"[sync] {table}: 单表重试成功 {len(rows)} 行")
+            return rows
+        except Exception as e:
+            print(f"[sync] {table}: 单表重试失败: {e}")
+            return None
+
+    try:
+        rng = turso.fetch_one(f'SELECT MIN("{date_col}") mn, MAX("{date_col}") mx FROM "{table}"')
+        mn = str((rng or {}).get("mn") or "")[:4]
+        mx = str((rng or {}).get("mx") or "")[:4]
+        if not (mn.isdigit() and mx.isdigit()):
+            return None
+        out = []
+        for year in range(int(mn), int(mx) + 1):
+            part = turso.fetch_all(
+                _select_sql(
+                    table,
+                    f'WHERE "{date_col}" >= ? AND "{date_col}" < ?',
+                ),
+                [f"{year}-01-01", f"{year + 1}-01-01"],
+            )
+            print(f"[sync] {table}: 分片 {year} 年 {len(part)} 行")
+            out.extend(part)
+        return out
+    except Exception as e:
+        print(f"[sync] {table}: 分片拉取失败: {e}")
+        return None
 
 
 def _ensure_local_indexes(conn):
@@ -291,13 +554,78 @@ def get_user_sync_enabled(user_id):
         return True
 
 
+# ---------- 作答表对账 ----------
+def _reconcile_answer_records(conn, turso, schema, max_days=20):
+    """本地作答表按云端为准对账，只处理“本地明显多出来”的日子。
+
+    判定：某天本地记录数 > 该天 user_word_daily.attempts。
+    attempts 是提交次数（重试会累加），正常一定 >= 当天题数；
+    反过来只可能是云端删过记录（如 2026-11-19 去重迁移），本地还留着旧行。
+    命中的日子才向云端拉当天的 record_id 重写，健康状态下 0 次额外请求。
+    """
+    if not schema:
+        return 0
+    try:
+        local = conn.execute(
+            "SELECT user_id, substr(answer_time,1,10) d, COUNT(*) c "
+            "FROM words_answer_records "
+            "WHERE answer_time IS NOT NULL AND length(answer_time) >= 10 "
+            "GROUP BY user_id, d").fetchall()
+        daily = {(r[0], r[1]): int(r[2] or 0) for r in conn.execute(
+            "SELECT user_id, day, SUM(attempts) FROM user_word_daily "
+            "WHERE day IS NOT NULL GROUP BY user_id, day").fetchall()}
+    except Exception as e:
+        print(f"[sync] 作答对账预检失败: {e}")
+        return 0
+
+    # 当天/昨天的数据可能还在写入，不动
+    cutoff = (datetime.datetime.now() - datetime.timedelta(days=2)).strftime("%Y-%m-%d")
+    suspects = [(uid, day) for uid, day, cnt in local
+                if day and day < cutoff and int(cnt) > daily.get((uid, day), 0)]
+    if not suspects:
+        return 0
+    if len(suspects) > max_days:
+        print(f"[sync] 待对账 {len(suspects)} 天，本轮先处理 {max_days} 天，其余下轮继续")
+
+    fixed = 0
+    for uid, day in suspects[:max_days]:
+        try:
+            nxt = (datetime.datetime.strptime(day, "%Y-%m-%d")
+                   + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+            rows = turso.fetch_all(
+                _select_sql("words_answer_records",
+                            'WHERE "user_id" = ? AND "answer_time" >= ? AND "answer_time" < ?'),
+                [uid, day, nxt])
+        except Exception as e:
+            print(f"[sync] 对账拉取失败 {uid}/{day}: {e}")
+            continue
+        if rows is None:
+            # 查询异常时绝不能当成“云端这天没数据”去删本地
+            print(f"[sync] 对账跳过 {uid}/{day}: 云端未返回结果")
+            continue
+        try:
+            conn.execute(
+                "DELETE FROM words_answer_records "
+                "WHERE user_id=? AND substr(answer_time,1,10)=?", [uid, day])
+            if rows:
+                _upsert_rows(conn, "words_answer_records", rows, schema)
+            conn.commit()
+            fixed += 1
+            print(f"[sync] 作答对账 {uid}/{day}: 本地多出，按云端重写 {len(rows)} 行")
+        except Exception as e:
+            conn.rollback()
+            print(f"[sync] 对账写入失败 {uid}/{day}: {e}")
+    return fixed
+
+
 # ---------- 主同步 ----------
 def sync_to_local(timeout=120, force_refresh_schema=False):
     """
     同步云端数据到本地SQLite（批量请求版）
-    - 1次HTTP请求拉取全部10张表
-    - 表结构缓存（减少PRAGMA请求）
-    - 全量小表覆盖式（DELETE+INSERT）
+    - 批量拉取全部同步表（表结构额外 1 次请求，命中缓存时省掉）
+    - 表结构缓存 + 字段变化自动刷新，避免云端加列后被静默丢弃
+    - 小表覆盖式（DELETE+INSERT）；大表按时间戳增量；user_words 按 tier_eval_upto 增量
+    - 诊断派生表（user_word_totals / user_daily_activity）7 天拉一次
     - 自动建本地索引
     - 查询失败的表跳过写入，保留旧数据
     """
@@ -322,40 +650,96 @@ def sync_to_local(timeout=120, force_refresh_schema=False):
             if not schemas:
                 return False, "无法获取表结构"
 
-            # 2. 建表
+            # 2. 建表（主键结构变化的表会重建，并强制本轮全量拉取）
+            rebuild_tables = set()
             for table in ALL_TABLES:
                 if table in schemas:
-                    _create_table_local(conn, table, schemas[table])
+                    if _create_table_local(conn, table, schemas[table]):
+                        rebuild_tables.add(table)
 
             # 3. 构建批量SQL（1次请求拉全部表）
+            first_sync = last_sync.startswith("2000-01-01")
+            now_dt = datetime.datetime.now()
+            diag_due = _days_since(state.get("diag_sync_at")) >= DIAG_REFRESH_DAYS
+            uw_full_due = _days_since(state.get("user_words_full_at")) >= INCR_FULL_REFRESH_DAYS.get("user_words", 7)
+
             statements = []
-            table_order = []
+            table_order = []   # (table, mode) mode: full / incr
+            full_pulled = set()
+
+            def add_stmt(table, sql, args, mode):
+                statements.append((sql, args))
+                table_order.append((table, mode))
+                if mode == "full":
+                    full_pulled.add(table)
+
             for table in FULL_TABLES:
-                statements.append((f'SELECT * FROM "{table}"', []))
-                table_order.append((table, False))
+                if table not in schemas:
+                    # 云端没有这张表（不同版本的库）：不能把 SELECT 发进批量，
+                    # 否则整批请求可能一起失败
+                    continue
+                add_stmt(table, _select_sql(table), [], "full")
+
+            # 诊断派生表：7 天才拉一次（页面不读，纯诊断）
+            if diag_due:
+                for table in DIAG_TABLES:
+                    if table in schemas:
+                        add_stmt(table, _select_sql(table), [], "full")
+                        print(f"[sync] {table}: 到期刷新（诊断表，{DIAG_REFRESH_DAYS}天一次）")
+
             for table, ts_field in INCR_TABLES.items():
-                if last_sync == "2000-01-01 00:00:00":
-                    # 首次同步：全量
-                    statements.append((f'SELECT * FROM "{table}"', []))
-                    table_order.append((table, False))
+                if table not in schemas:
+                    continue
+                # 本地主键重建过 / 首次同步 / user_words 到期校准：整表拉
+                if table in rebuild_tables or first_sync or (table == "user_words" and uw_full_due):
+                    add_stmt(table, _select_sql(table), [], "full")
+                    continue
+                schema = schemas.get(table, [])
+                col_names = [s[0] for s in schema]
+                if table == "user_word_daily" and "day" in col_names:
+                    # 这条查询只按 day 过滤，依赖云端单列索引 idx_uwd_day(day)；
+                    # 没有它云端会全表扫描整张日表（实测 7.7 万行），同步白白多读流量。
+                    # 以桌面端 ensure_tier_schema 的 DDL 为准，App 端不需要也不能建云端索引。
+                    # 按天增量：从上一次同步日前一天开始重拉，覆盖当天晚到/补写的行
+                    try:
+                        last_day = datetime.datetime.strptime(last_sync[:10], "%Y-%m-%d").date()
+                        start_day = (last_day - datetime.timedelta(days=1)).isoformat()
+                    except Exception:
+                        start_day = last_sync[:10]
+                    add_stmt(table, _select_sql(table, 'WHERE "day" >= ?', 'ORDER BY "day"'),
+                             [start_day], "incr")
+                elif table == "user_words" and ts_field in col_names:
+                    # 正常同步：只拉最近 2 天内被判定过的词（含 2 天重叠，防时钟偏差漏行）
+                    try:
+                        since_dt = datetime.datetime.strptime(last_sync[:19], "%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        since_dt = now_dt
+                    start_ts = (since_dt - datetime.timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+                    add_stmt(table, _select_sql(table, f'WHERE "{ts_field}" > ?', f'ORDER BY "{ts_field}"'),
+                             [start_ts], "incr")
+                elif ts_field in col_names:
+                    add_stmt(table, _select_sql(table, f'WHERE "{ts_field}" > ?', f'ORDER BY "{ts_field}"'),
+                             [last_sync], "incr")
                 else:
-                    # 增量：检查字段是否存在
-                    schema = schemas.get(table, [])
-                    col_names = [s[0] for s in schema]
-                    if ts_field in col_names:
-                        statements.append((f'SELECT * FROM "{table}" WHERE "{ts_field}" > ? ORDER BY "{ts_field}"', [last_sync]))
-                        table_order.append((table, True))
-                    else:
-                        statements.append((f'SELECT * FROM "{table}"', []))
-                        table_order.append((table, False))
+                    add_stmt(table, _select_sql(table), [], "full")
 
             # 4. 单次批量请求
             print(f"[sync] 批量请求 {len(statements)} 张表...")
             all_rows = turso.fetch_many(statements)
 
+            # 4.1 批量里个别表可能因单次响应过大失败（如 user_word_daily 全量 7 万行），
+            #     单表重试/按年分片，避免整张表被跳过导致本地长期缺数据
+            for i, rows in enumerate(all_rows):
+                if rows is None and i < len(statements):
+                    sql, args = statements[i]
+                    tbl = table_order[i][0]
+                    print(f"[sync] {tbl}: 批量失败，单表重试...")
+                    all_rows[i] = _fetch_table_retry(turso, tbl, sql, args)
+
             # 5. 串行写入（查询失败的表跳过，保留旧数据）
             total = 0
-            for idx, (table, is_incr) in enumerate(table_order):
+            ok_tables = set()
+            for idx, (table, mode) in enumerate(table_order):
                 rows = all_rows[idx] if idx < len(all_rows) else None
                 if rows is None:
                     print(f"[sync] {table}: 查询失败，跳过写入（保留旧数据）")
@@ -363,21 +747,37 @@ def sync_to_local(timeout=120, force_refresh_schema=False):
                 schema = schemas.get(table)
                 if not schema:
                     continue
-                if table in FULL_TABLES:
+                schema = _align_schema_with_rows(turso, conn, table, rows, schema, schemas)
+                if mode == "full":
                     cnt = _replace_rows(conn, table, rows, schema)
                     print(f"[sync] {table}: {cnt} 行 (全量覆盖)")
                 else:
                     cnt = _upsert_rows(conn, table, rows, schema)
-                    mode = "增量" if is_incr else "全量"
-                    print(f"[sync] {table}: {cnt} 行 ({mode})")
+                    print(f"[sync] {table}: {cnt} 行 (增量)")
                 total += cnt
+                ok_tables.add(table)
 
             # 6. 建本地索引
             _ensure_local_indexes(conn)
+            _save_schema_cache(schemas)
+
+            # 6.1 作答表对账：云端删过的记录本地不会自动消失，按天补删
+            try:
+                _reconcile_answer_records(
+                    conn, turso, schemas.get("words_answer_records"),
+                    max_days=20)
+            except Exception as e:
+                print(f"[sync] 作答对账跳过: {e}")
+
+            # 7. 记录各类拉取时间（只记成功的，失败下轮会重试）
+            if diag_due and all(t in ok_tables for t in DIAG_TABLES if t in schemas):
+                state["diag_sync_at"] = now_str
+            if "user_words" in full_pulled and "user_words" in ok_tables:
+                state["user_words_full_at"] = now_str
 
             state["last_sync"] = now_str
             _save_state(state)
-            return True, f"同步完成，共写入 {total} 行（1次请求）"
+            return True, f"同步完成，共写入 {total} 行"
         except Exception as e:
             return False, f"同步失败: {e}"
         finally:
@@ -394,25 +794,38 @@ def force_full_sync(timeout=120):
             conn = sqlite3.connect(_local_db_path())
             schemas = _get_all_schemas(turso, force_refresh=True)
 
-            statements = [(f'SELECT * FROM "{t}"', []) for t in ALL_TABLES]
+            statements = [(_select_sql(t), []) for t in ALL_TABLES if t in schemas]
+            fetch_tables = [t for t in ALL_TABLES if t in schemas]
             all_rows = turso.fetch_many(statements)
+            # 个别大表单次响应失败时单表重试/按年分片
+            for i, rows in enumerate(all_rows):
+                if rows is None and i < len(statements):
+                    tbl = fetch_tables[i]
+                    print(f"[sync-full] {tbl}: 批量失败，单表重试...")
+                    all_rows[i] = _fetch_table_retry(turso, tbl, statements[i][0], [])
 
             total = 0
-            for idx, table in enumerate(ALL_TABLES):
+            for idx, table in enumerate(fetch_tables):
                 if table not in schemas:
                     continue
                 rows = all_rows[idx] if idx < len(all_rows) else None
                 if rows is None:
                     print(f"[sync-full] {table}: 查询失败，跳过")
                     continue
-                _create_table_local(conn, table, schemas[table])
-                cnt = _replace_rows(conn, table, rows, schemas[table])
+                schema = _align_schema_with_rows(turso, conn, table, rows, schemas[table], schemas)
+                _create_table_local(conn, table, schema)
+                cnt = _replace_rows(conn, table, rows, schema)
                 total += cnt
                 print(f"[sync-full] {table}: {cnt} 行")
 
             _ensure_local_indexes(conn)
+            _save_schema_cache(schemas)
             state = _load_state()
-            state["last_sync"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            state["last_sync"] = now_str
+            # 全量拉过就重置两类定时刷新，避免紧接着又重复拉一遍
+            state["diag_sync_at"] = now_str
+            state["user_words_full_at"] = now_str
             _save_state(state)
             return True, f"全量同步完成，共写入 {total} 行（1次请求）"
         except Exception as e:

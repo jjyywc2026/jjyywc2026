@@ -245,7 +245,7 @@ class MachineStatusTab(AdminBaseTab):
             heartbeat = str(r.get('last_heartbeat', ''))[:19]
             last_active = str(r.get('last_active', ''))[:19]
             ip = r.get('ip_address', '') or '未知'
-            battery = r.get('battery_pct', 100)
+            battery = r.get('battery_pct')
             cpu = r.get('cpu_pct', 0)
             mem = r.get('mem_pct', 0)
             disk_free = r.get('disk_free_gb', 0)
@@ -266,7 +266,8 @@ class MachineStatusTab(AdminBaseTab):
                 except Exception:
                     pass
             online_color = '#43A047' if is_online else '#9E9E9E'
-            online_text = '电脑在线' if is_online else f'电脑离线({int(hb_age//60)}分前)'
+            online_text = '电脑在线' if is_online else (
+                f'电脑离线({int(hb_age//60)}分前)' if heartbeat else '电脑离线(无心跳)')
 
             # 登录状态判断：优先用uid，uid=0时通过machine_id查找活跃会话
             sess_hb = uinfo.get('_session_last_heartbeat')
@@ -351,11 +352,20 @@ class MachineStatusTab(AdminBaseTab):
             else:
                 warn_base_text = "00:00:00（今日未重置）"
 
-            # 电量颜色
-            if battery <= 20:
+            # 电量颜色（台式机/无电池上报 0%，不能当成"电量耗尽"标红）
+            charging = r.get('battery_charging', 0) or 0
+            try:
+                bat_val = None if battery is None else int(float(battery))
+            except (TypeError, ValueError):
+                bat_val = None
+            has_battery = bat_val is not None and not (bat_val <= 0 and not charging)
+            if not has_battery:
+                bat_color = '#90A4AE'
+                bat_icon = ft.Icons.POWER
+            elif bat_val <= 20:
                 bat_color = '#E53935'
                 bat_icon = ft.Icons.BATTERY_ALERT
-            elif battery <= 50:
+            elif bat_val <= 50:
                 bat_color = '#FB8C00'
                 bat_icon = ft.Icons.BATTERY_FULL
             else:
@@ -450,7 +460,8 @@ class MachineStatusTab(AdminBaseTab):
                                 ft.Icon(bat_icon, size=20, color=bat_color),
                                 ft.Icon(ft.Icons.BOLT, size=10, color='#FFC107') if charging else ft.Container(width=10),
                             ], spacing=1),
-                            ft.Text(f"{battery}%", size=10, color=bat_color, weight=ft.FontWeight.W_700),
+                            ft.Text(f"{bat_val}%" if has_battery else "外接电源", size=10,
+                                    color=bat_color, weight=ft.FontWeight.W_700),
                         ], spacing=0, alignment=ft.MainAxisAlignment.CENTER,
                           horizontal_alignment=ft.CrossAxisAlignment.CENTER),
                     ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),

@@ -131,26 +131,64 @@ class TimeLimitsTab(AdminBaseTab):
                                   border_radius=8, expand=True)
 
             def _on_select(e):
-                uid = int(user_dd.value)
-                # 检查是否已存在
-                existing = self._safe("SELECT 1 FROM User_time_Limits WHERE user_id=?", [uid])
-                if existing:
-                    self.snack("该用户已有时间限制配置，请直接编辑")
-                    self._close_dialog(dlg)
+                if not user_dd.value:
+                    self.snack("请先选择用户")
                     return
-                # 插入默认空记录（含允许使用时段默认值）
-                self.db.execute(
-                    "INSERT INTO User_time_Limits (user_id, default_input_time, default_daily_limit, cool_time, use__computer_start_time, use__computer_end_time) VALUES (?,?,?,?,?,?)",
-                    [uid, 0, 0, 0, "00:00", "23:59"])
-                self._log_operation("add_time_limits", "User_time_Limits", target_id=uid)
-                self._close_dialog(dlg)
-                self.snack("已创建，请编辑配置")
-                # 读取新记录并打开编辑
-                row = self._safe("SELECT * FROM User_time_Limits WHERE user_id=?", [uid])
-                if row:
-                    self._edit(row[0])
-                else:
-                    self.page.run_task(self._load)
+                uid = int(user_dd.value)
+
+                def _work():
+                    # 查重 / 插入 / 回读一次线程走完，避免 3 次往返期间按钮像没反应
+                    exist = self.db.fetch_one(
+                        "SELECT 1 FROM User_time_Limits WHERE user_id=?", [uid])
+                    if exist:
+                        return 'exists', None
+                    # 初始值不能写 0：桌面端开机直接把 temp_up_* 当上限用，0 分钟＝孩子用不了电脑。
+                    # 取现有配置里最常见的「单次/每日」组合当模板，没有历史配置才退回 60/120。
+                    tpl = self.db.fetch_one(
+                        "SELECT default_input_time AS i, default_daily_limit AS d, "
+                        "MAX(COALESCE(max_daily_limit, 0)) AS md, "
+                        "MAX(COALESCE(cool_time, 0)) AS ct, COUNT(*) AS c "
+                        "FROM User_time_Limits "
+                        "WHERE COALESCE(default_input_time, 0) > 0 AND COALESCE(default_daily_limit, 0) > 0 "
+                        "GROUP BY default_input_time, default_daily_limit "
+                        "ORDER BY c DESC, d ASC LIMIT 1") or {}
+                    try:
+                        d_input = int(tpl.get('i') or 60)
+                        d_daily = int(tpl.get('d') or 120)
+                        md = int(tpl.get('md') or 0)
+                        ct = int(tpl.get('ct') or 0)
+                    except (TypeError, ValueError):
+                        d_input, d_daily, md, ct = 60, 120, 0, 0
+                    self.db.execute(
+                        "INSERT INTO User_time_Limits "
+                        "(user_id, default_input_time, default_daily_limit, "
+                        "temp_up_input_time, temp_up_daily_limit, max_daily_limit, cool_time, "
+                        "use__computer_start_time, use__computer_end_time) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)",
+                        [uid, d_input, d_daily, d_input, d_daily,
+                         max(md, d_daily), ct, "00:00", "23:59"])
+                    return 'ok', self.db.fetch_one(
+                        "SELECT * FROM User_time_Limits WHERE user_id=?", [uid])
+
+                async def _run():
+                    try:
+                        state, row = await asyncio.to_thread(_work)
+                    except Exception as ex:
+                        self.snack(f"创建失败: {ex}")
+                        return
+                    if state == 'exists':
+                        self.snack("该用户已有时间限制配置，请直接编辑")
+                        self._close_dialog(dlg)
+                        return
+                    self._log_operation("add_time_limits", "User_time_Limits", target_id=uid)
+                    self._close_dialog(dlg)
+                    self.snack("已创建，请编辑配置")
+                    if row:
+                        self._edit(row)
+                    else:
+                        await self._load()
+
+                self.page.run_task(_run)
 
             dlg = ft.AlertDialog(
                 title=ft.Text("新建时间限制", size=16, weight=ft.FontWeight.BOLD),
@@ -290,12 +328,46 @@ class TimeLimitsTab(AdminBaseTab):
                 if key.endswith('_limit'):
                     ftype = "number"
                 if ftype == "number":
-                    vals[key] = int(v) if v and str(v).strip() else 0
+                    txt = str(v).strip() if v is not None else ''
+                    if not txt:
+                        # 「临时值」才是桌面端真正生效的上限（temp_up_input_time / temp_up_daily_limit），
+                        # 空着写 0 等于把孩子锁死在 0 分钟；空则沿用默认值
+                        if key == 'temp_up_input_time':
+                            vals[key] = vals.get('default_input_time', 0)
+                        elif key == 'temp_up_daily_limit':
+                            vals[key] = vals.get('default_daily_limit', 0)
+                        else:
+                            vals[key] = 0
+                        continue
+                    try:
+                        num = int(float(txt))
+                    except (TypeError, ValueError):
+                        self.snack(f"「{refs[key].label}」必须填数字")
+                        return
+                    if num < 0:
+                        self.snack(f"「{refs[key].label}」不能为负数")
+                        return
+                    vals[key] = num
                 else:
                     vals[key] = v or None
             self._close_dialog(dlg)
 
             def do_save():
+                # 桌面端开机读的是 temp_up_*（单次上限、每日上限），default_* 只是重置基准。
+                # 只改「默认值」不改「临时值」时，必须同步写生效值，否则孩子端仍按旧上限走。
+                def _as_int(v):
+                    try:
+                        return int(float(v))
+                    except (TypeError, ValueError):
+                        return 0
+                if (_as_int(vals.get('default_input_time')) != _as_int(row.get('default_input_time'))
+                        and _as_int(vals.get('temp_up_input_time')) == _as_int(row.get('temp_up_input_time'))):
+                    vals['temp_up_input_time'] = _as_int(vals.get('default_input_time'))
+                    vals['input_time_up_time'] = None
+                if (_as_int(vals.get('default_daily_limit')) != _as_int(row.get('default_daily_limit'))
+                        and _as_int(vals.get('temp_up_daily_limit')) == _as_int(row.get('temp_up_daily_limit'))):
+                    vals['temp_up_daily_limit'] = _as_int(vals.get('default_daily_limit'))
+                    vals['daily_limit_up_time'] = None
                 sets = ", ".join(f"{k}=?" for k in vals)
                 self.db.execute(f"UPDATE User_time_Limits SET {sets} WHERE user_id=?",
                                 list(vals.values()) + [uid])

@@ -196,7 +196,7 @@ class AdminLogsTab(AdminBaseTab):
                             "OR operation_type LIKE ? OR target_type LIKE ? OR CAST(target_id AS TEXT) LIKE ?)")
                     kw = f"%{keyword}%"
                     params.extend([kw, kw, kw, kw, kw, kw])
-                sql += " ORDER BY operation_time DESC LIMIT ?"
+                sql += " ORDER BY operation_time DESC, id DESC LIMIT ?"
                 params.append(20)
                 return self.db.fetch_all(sql, params), None
             except Exception as e:
@@ -238,7 +238,7 @@ class AdminLogsTab(AdminBaseTab):
                             "OR operation_type LIKE ? OR target_type LIKE ? OR CAST(target_id AS TEXT) LIKE ?)")
                     kw = f"%{keyword}%"
                     params.extend([kw, kw, kw, kw, kw, kw])
-                sql += " ORDER BY operation_time DESC LIMIT ? OFFSET ?"
+                sql += " ORDER BY operation_time DESC, id DESC LIMIT ? OFFSET ?"
                 params.extend([20, offset])
                 return self.db.fetch_all(sql, params), None
             except Exception as e:

@@ -186,6 +186,9 @@ class RewardDistributionTab(AdminBaseTab):
             except (ValueError, AttributeError):
                 self.snack("请输入有效的数量")
                 return
+            if qty <= 0:
+                self.snack("发放数量必须大于 0")
+                return
             desc = f"用户{uid}发放{tname} ID:{item_id} ×{qty}"
             self.confirm_and_run("确认发放", f"确定给{desc}吗？",
                                  self._do_send_item, uid, rtype, item_id, qty, reason,
@@ -196,24 +199,32 @@ class RewardDistributionTab(AdminBaseTab):
             except ValueError:
                 self.snack("请输入有效的数值")
                 return
+            if val <= 0:
+                self.snack("发放数值必须大于 0")
+                return
             desc = f"用户{uid}发放{tname} {val}"
             self.confirm_and_run("确认发放", f"确定给{desc}吗？",
                                  self._do_send_value, uid, rtype, val, reason,
                                  success_msg="发放成功", loading_msg="发放中...")
 
     async def _do_send_item(self, uid, rtype, item_id, qty, reason):
+        import asyncio
         if rtype == 'gift':
-            ok, msg = self.reward_svc.distribute_gift(uid, item_id, qty, reason)
+            ok, msg = await asyncio.to_thread(
+                self.reward_svc.distribute_gift, uid, item_id, qty, reason)
         else:
-            ok, msg = self.reward_svc.distribute(uid, 'item', item_id=item_id,
-                                                  item_quantity=qty, reason=reason)
+            ok, msg = await asyncio.to_thread(
+                self.reward_svc.distribute, uid, 'item', item_id=item_id,
+                item_quantity=qty, reason=reason)
         if not ok:
             raise Exception(msg)
         # 奖励发放记录在reward_distribution表（奖励历史），不再写入操作日志
         await self._load_history()
 
     async def _do_send_value(self, uid, rtype, val, reason):
-        ok, msg = self.reward_svc.distribute(uid, rtype, value=val, reason=reason)
+        import asyncio
+        ok, msg = await asyncio.to_thread(
+            self.reward_svc.distribute, uid, rtype, value=val, reason=reason)
         if not ok:
             raise Exception(msg)
         # 奖励发放记录在reward_distribution表（奖励历史），不再写入操作日志

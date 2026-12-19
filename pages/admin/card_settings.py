@@ -1,6 +1,7 @@
 import flet as ft
 import asyncio
 import datetime
+import re
 from pages.admin.base import AdminBaseTab
 
 
@@ -251,7 +252,19 @@ class CardSettingsTab(AdminBaseTab):
             for key, label, ftype, default, hint in self.CONFIG_FIELDS:
                 v = refs[key].value
                 if ftype == "number":
-                    vals[key] = int(v) if v and str(v).strip() else default
+                    txt = str(v).strip() if v is not None else ''
+                    if not txt:
+                        vals[key] = default
+                        continue
+                    try:
+                        num = int(float(txt))
+                    except (TypeError, ValueError):
+                        self.snack(f"「{label}」必须填数字")
+                        return
+                    if num < 0:
+                        self.snack(f"「{label}」不能为负数")
+                        return
+                    vals[key] = num
                 else:
                     vals[key] = (v or '').strip() or str(default)
             try:
@@ -363,31 +376,55 @@ class CardSettingsTab(AdminBaseTab):
             start = (start_tf.value or '').strip()
             end = (end_tf.value or '').strip()
             en = int(enabled_dd.value or 0)
-            if not start or not end:
-                self.snack("请填写开始和结束时间")
+
+            def _norm_time(s):
+                # 桌面端按 "HH:MM" 直接比较字符串，写入 8:00 / 25:99 会让窗口判定失效
+                m = re.match(r'^(\d{1,2}):(\d{2})$', s)
+                if not m:
+                    return None
+                h, mi = int(m.group(1)), int(m.group(2))
+                if not (0 <= h <= 23 and 0 <= mi <= 59):
+                    return None
+                return f"{h:02d}:{mi:02d}"
+
+            ns, ne = _norm_time(start), _norm_time(end)
+            if not ns or not ne:
+                self.snack("时间格式应为 HH:MM（例如 08:00、21:30）")
                 return
-            try:
+            if en == 1 and ns == ne:
+                self.snack("启用时间窗口时，开始时间不能等于结束时间")
+                return
+
+            cfg_before = {k: cfg.get(k) for k in
+                          ['time_window_start', 'time_window_end', 'time_window_enabled']}
+            admin_name = getattr(self.page, '_user_data', {}).get('username', '管理员')
+
+            def _work():
                 self.db.execute(
                     """UPDATE app_config SET time_window_start=?, time_window_end=?,
                        time_window_enabled=?, updated_at=CURRENT_TIMESTAMP WHERE user_id=?""",
-                    [start, end, en, self._current_uid])
+                    [ns, ne, en, self._current_uid])
+                status = '已启用' if en == 1 else '已禁用'
+                self.db.add_user_message(self._current_uid, '使用时间窗口已调整',
+                                         f"时间窗口{status}\n时段：{ns} ~ {ne}\n操作人：{admin_name}", 'timelimit')
+
+            async def _run():
+                try:
+                    await asyncio.to_thread(_work)
+                except Exception as ex:
+                    self.snack(f"保存失败: {ex}")
+                    return
                 self._log_operation("edit_time_window", "app_config",
                                     target_id=self._current_uid,
-                                    details=f"{start}~{end} 启用:{en}",
-                                    before_state={k: cfg.get(k) for k in
-                                                  ['time_window_start', 'time_window_end', 'time_window_enabled']},
-                                    after_state={'time_window_start': start, 'time_window_end': end,
+                                    details=f"{ns}~{ne} 启用:{en}",
+                                    before_state=cfg_before,
+                                    after_state={'time_window_start': ns, 'time_window_end': ne,
                                                  'time_window_enabled': en})
-                # 用户消息通知
-                status = '已启用' if en == 1 else '已禁用'
-                admin_name = getattr(self.page, '_user_data', {}).get('username', '管理员')
-                detail = f"时间窗口{status}\n时段：{start} ~ {end}\n操作人：{admin_name}"
-                self.db.add_user_message(self._current_uid, '使用时间窗口已调整', detail, 'timelimit')
                 self.snack("保存成功")
                 self._close_dialog(dlg)
-                self.page.run_task(self._reload)
-            except Exception as ex:
-                self.snack(f"保存失败: {ex}")
+                await self._reload()
+
+            self.page.run_task(_run)
 
         dlg = ft.AlertDialog(
             title=ft.Text("时间窗口设置", size=15, weight=ft.FontWeight.BOLD),
@@ -452,6 +489,12 @@ class CardSettingsTab(AdminBaseTab):
                 return
             try:
                 if is_edit:
+                    dup = self.db.fetch_one(
+                        "SELECT id FROM card_allowed_dates WHERE user_id=? AND allowed_date=? AND id<>?",
+                        [self._current_uid, d, item['id']])
+                    if dup:
+                        self.snack(f"该日期已存在（ID:{dup['id']}），不能改成重复日期")
+                        return
                     self.db.execute(
                         "UPDATE card_allowed_dates SET allowed_date=?, description=? WHERE id=?",
                         [d, desc, item['id']])

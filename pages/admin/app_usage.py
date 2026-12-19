@@ -196,11 +196,11 @@ class AppUsageTab(AdminBaseTab):
                 bgcolor=ft.Colors.GREY_50, border_radius=8)
             return
 
-        total_sec = sum(r.get('total_seconds', 0) or 0 for r in rows)
+        total_sec = sum(int(r.get('total_seconds') or 0) for r in rows)
         app_count = len(set(r.get('app_name', '') for r in rows if r.get('app_name')))
         top_app = rows[0] if rows else None
         top_name = top_app.get('app_name', '未知') if top_app else '无'
-        top_sec = top_app.get('total_seconds', 0) or 0 if top_app else 0
+        top_sec = int(top_app.get('total_seconds') or 0) if top_app else 0
 
         total_str = self._fmt_duration(total_sec)
         top_str = self._fmt_duration(top_sec)

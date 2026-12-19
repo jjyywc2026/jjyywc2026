@@ -53,13 +53,22 @@ class GuoxueConfigTab(AdminBaseTab):
             self.snack(f"加载失败: {err}")
             return
         self._cat_opts = [c['category'] for c in (cats or []) if c.get('category')]
+        # 用户下拉：全部用户 + 用户表里的每个账号（原来只填了「全部用户」，导致添加/编辑时选不到人）
         self._user_opts = ['0:全部用户']
+        for u in (users or []):
+            uid = int(u.get('user_id') or 0)
+            if uid <= 0:
+                continue
+            name = str(u.get('username') or '').strip() or f'用户{uid}'
+            self._user_opts.append(f'{uid}:{name}')
 
         # 按用户分组
         groups = {}
         for cfg in configs or []:
             uid = cfg.get('user_id', 0)
             uname = cfg.get('username') or ('全部用户' if uid == 0 else f'用户{uid}')
+            if uid == 0:
+                uname = '全部用户（桌面端不读取，请改到具体用户）'
             key = (uid, uname)
             if key not in groups:
                 groups[key] = []
@@ -124,6 +133,26 @@ class GuoxueConfigTab(AdminBaseTab):
                 return u
         return f"{uid}:用户{uid}"
 
+    def _user_options(self, current_uid=None):
+        """用户下拉选项。
+
+        桌面端 home_page_chinese_culture.py 是按 `WHERE user_id = ?` 精确取配置的，
+        没有任何「全部用户(0)」回落逻辑，所以 0 只是历史脏数据，不能当可选项提供给管理员。
+        只有编辑历史 0 行时才把它放进选项，避免下拉值失效显示空白。
+        """
+        uid = int(current_uid or 0)
+        if uid > 0:
+            opts = [o for o in (self._user_opts or []) if not o.startswith("0:")]
+            if not opts:
+                opts = ["请选择用户"]
+        else:
+            opts = list(self._user_opts or [])
+            if "0:全部用户" not in opts:
+                opts.insert(0, "0:全部用户")
+        if uid > 0 and not any(o.startswith(f"{uid}:") for o in opts):
+            opts.append(self._fmt_user_opt(uid))
+        return opts
+
     def _add_config(self, e=None):
         self._open_config_form(None)
 
@@ -133,9 +162,11 @@ class GuoxueConfigTab(AdminBaseTab):
     def _open_config_form(self, cfg):
         is_edit = cfg is not None
         cat_opts = self._cat_opts or CATEGORY_OPTIONS
+        current_uid = int(cfg.get('user_id') or 0) if is_edit else 0
 
         fields = [
-            ("用户", "user_id", self._fmt_user_opt(cfg.get('user_id', 0)) if is_edit else "0:全部用户", self._user_opts),
+            ("用户", "user_id", self._fmt_user_opt(current_uid),
+             self._user_options(current_uid)),
             ("分类", "category", cfg.get('category', '') if is_edit else "", cat_opts),
             ("等级", "level", cfg.get('level', '小学') if is_edit else "小学", LEVEL_OPTIONS),
             ("题目数量", "question_count", cfg.get('question_count', 5) if is_edit else 5, "number"),
@@ -143,13 +174,33 @@ class GuoxueConfigTab(AdminBaseTab):
 
         def on_submit(data):
             try:
-                uid_str = str(data['user_id'] or '0')
-                uid = int(uid_str.split(':')[0]) if ':' in uid_str else int(uid_str or 0)
-                cat = data['category'].strip()
+                uid_str = str(data['user_id'] or '')
+                try:
+                    uid = int(uid_str.split(':', 1)[0]) if ':' in uid_str else int(uid_str)
+                except ValueError:
+                    uid = 0
+                if uid <= 0:
+                    self.snack("请选择具体用户：桌面端按用户ID精确读取配置，「全部用户」不会生效")
+                    return
+                cat = (data['category'] or '').strip()
                 level = data['level']
-                qcnt = int(data['question_count'] or 5)
+                try:
+                    qcnt = int(data['question_count'] or 0)
+                except (TypeError, ValueError):
+                    qcnt = 0
                 if not cat:
-                    self.snack("请输入分类")
+                    self.snack("请选择或输入分类")
+                    return
+                if qcnt <= 0:
+                    self.snack("题目数量必须大于 0")
+                    return
+                # 同一用户 + 分类 + 等级只能有一条，否则桌面端会把同一组题重复取两遍
+                dup_sql = ("SELECT id FROM test_config WHERE user_id=? AND category=? AND level=?"
+                           + (" AND id<>?" if is_edit else ""))
+                dup_args = [uid, cat, level] + ([cfg['id']] if is_edit else [])
+                dup = self.db.fetch_one(dup_sql, dup_args)
+                if dup:
+                    self.snack(f"该用户在「{cat} / {level}」已有配置，请直接编辑那一条")
                     return
                 if is_edit:
                     self.db.execute(
@@ -182,6 +233,7 @@ class GuoxueConfigTab(AdminBaseTab):
                              success_msg="已删除", loading_msg="删除中...")
 
     async def _do_delete_config(self, cfg_id):
-        self.db.execute("DELETE FROM test_config WHERE id=?", [cfg_id])
+        await asyncio.to_thread(
+            self.db.execute, "DELETE FROM test_config WHERE id=?", [cfg_id])
         self._log_operation("delete_test_config", "test_config", target_id=cfg_id)
         await self._reload()

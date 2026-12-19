@@ -637,25 +637,38 @@ class UserManagementTab(AdminBaseTab):
     async def _do_reset_password(self, user_id, new_pwd):
         h1 = hashlib.md5(new_pwd.encode()).hexdigest()
         hashed = hashlib.md5(h1.encode()).hexdigest()
-        self.db.execute("UPDATE users SET password=? WHERE user_id=?", [hashed, user_id])
-        self._log_operation("reset_password", "user", target_id=user_id, details="重置为123456")
         admin_name = getattr(self.page, '_user_data', {}).get('username', '管理员')
-        self.db.add_user_message(user_id, '登录密码已重置', f'{admin_name} 将你的登录密码重置为 123456\n为了账户安全，请登录后尽快修改密码', 'system')
+
+        def _work():
+            # 同步云端调用放到线程里：否则改密码期间 loading 圈不转、整页无响应
+            self.db.execute("UPDATE users SET password=? WHERE user_id=?", [hashed, user_id])
+            self.db.add_user_message(user_id, '登录密码已重置',
+                                     f'{admin_name} 将你的登录密码重置为 123456\n为了账户安全，请登录后尽快修改密码', 'system')
+
+        await asyncio.to_thread(_work)
+        self._log_operation("reset_password", "user", target_id=user_id, details="重置为123456")
         await self._load_users()
 
     # ---------- 修改密码 ----------
     def _change_password(self, user):
-        fields = [
-            ("新密码", "new_pwd", "", "text"),
-            ("确认密码", "confirm_pwd", "", "text"),
-        ]
-        def on_submit(data):
-            pwd = data['new_pwd'].strip()
-            confirm = data['confirm_pwd'].strip()
+        # 用自定义表单：校验在主线程完成，校验通过后才弹一次确认。
+        # 不能用 form_dialog + 内部 confirm_and_run：form_dialog 默认自带“确认保存”，
+        # 且 on_submit 跑在 asyncio.to_thread 里，校验失败也会被 work() 当成成功提示“保存成功”。
+        new_pwd = ft.TextField(
+            label="新密码", password=True, can_reveal_password=True,
+            hint_text="6-20位，字母+数字", border_radius=8, expand=True)
+        confirm_pwd = ft.TextField(
+            label="确认密码", password=True, can_reveal_password=True,
+            border_radius=8, expand=True)
+
+        def do_submit(e):
+            raw = new_pwd.value or ""
+            pwd = raw.strip()
+            confirm = (confirm_pwd.value or "").strip()
             if len(pwd) < 6 or len(pwd) > 20:
                 self.snack("密码长度需6-20位")
                 return
-            if ' ' in pwd:
+            if ' ' in raw:
                 self.snack("密码不能包含空格")
                 return
             import re
@@ -671,16 +684,32 @@ class UserManagementTab(AdminBaseTab):
             if pwd != confirm:
                 self.snack("两次密码不一致")
                 return
+            self._close_dialog(dlg)
             self.confirm_and_run(
                 "修改密码", f"确定修改「{user.get('username','')}」的密码吗？",
                 self._do_change_password, user['user_id'], pwd,
                 success_msg="密码修改成功", loading_msg="修改中...")
-        self.form_dialog(f"修改密码 - {user.get('username','')}", fields, on_submit)
+
+        dlg = ft.AlertDialog(
+            title=ft.Text(f"修改密码 - {user.get('username','')}",
+                          size=16, weight=ft.FontWeight.BOLD),
+            content=ft.Container(
+                content=ft.Column([new_pwd, confirm_pwd], spacing=10, tight=True),
+                width=360, padding=4),
+            actions=[
+                ft.TextButton("取消", on_click=lambda e: self._close_dialog(dlg)),
+                ft.ElevatedButton("保存", on_click=do_submit,
+                                  style=ft.ButtonStyle(bgcolor=ft.Colors.BLUE_600,
+                                                       color=ft.Colors.WHITE)),
+            ],
+        )
+        self.page.open(dlg)
 
     async def _do_change_password(self, user_id, new_pwd):
         h1 = hashlib.md5(new_pwd.encode()).hexdigest()
         hashed = hashlib.md5(h1.encode()).hexdigest()
-        self.db.execute("UPDATE users SET password=? WHERE user_id=?", [hashed, user_id])
+        await asyncio.to_thread(
+            self.db.execute, "UPDATE users SET password=? WHERE user_id=?", [hashed, user_id])
         self._log_operation("change_password", "user", target_id=user_id)
         await self._load_users()
 
@@ -695,25 +724,35 @@ class UserManagementTab(AdminBaseTab):
     async def _do_reset_out_password(self, user_id, new_pwd):
         h1 = hashlib.md5(new_pwd.encode()).hexdigest()
         hashed = hashlib.md5(h1.encode()).hexdigest()
-        self.db.execute("UPDATE users SET out_password=? WHERE user_id=?", [hashed, user_id])
-        self._log_operation("reset_out_password", "user", target_id=user_id, details="重置为123456")
         admin_name = getattr(self.page, '_user_data', {}).get('username', '管理员')
-        self.db.add_user_message(user_id, '二级密码已重置', f'{admin_name} 将你的二级密码重置为 123456\n请及时修改以保障安全', 'system')
+
+        def _work():
+            self.db.execute("UPDATE users SET out_password=? WHERE user_id=?", [hashed, user_id])
+            self.db.add_user_message(user_id, '二级密码已重置',
+                                     f'{admin_name} 将你的二级密码重置为 123456\n请及时修改以保障安全', 'system')
+
+        await asyncio.to_thread(_work)
+        self._log_operation("reset_out_password", "user", target_id=user_id, details="重置为123456")
         await self._load_users()
 
     # ---------- 修改二级密码 ----------
     def _change_out_password(self, user):
-        fields = [
-            ("新二级密码", "new_pwd", "", "text"),
-            ("确认二级密码", "confirm_pwd", "", "text"),
-        ]
-        def on_submit(data):
-            pwd = data['new_pwd'].strip()
-            confirm = data['confirm_pwd'].strip()
+        # 与登录密码一致：校验放主线程，只弹一次确认，避免 form_dialog 的双重确认与误报成功。
+        new_pwd = ft.TextField(
+            label="新二级密码", password=True, can_reveal_password=True,
+            hint_text="6-20位，字母+数字", border_radius=8, expand=True)
+        confirm_pwd = ft.TextField(
+            label="确认二级密码", password=True, can_reveal_password=True,
+            border_radius=8, expand=True)
+
+        def do_submit(e):
+            raw = new_pwd.value or ""
+            pwd = raw.strip()
+            confirm = (confirm_pwd.value or "").strip()
             if len(pwd) < 6 or len(pwd) > 20:
                 self.snack("二级密码长度需6-20位")
                 return
-            if ' ' in pwd:
+            if ' ' in raw:
                 self.snack("二级密码不能包含空格")
                 return
             import re
@@ -723,16 +762,32 @@ class UserManagementTab(AdminBaseTab):
             if pwd != confirm:
                 self.snack("两次二级密码不一致")
                 return
+            self._close_dialog(dlg)
             self.confirm_and_run(
                 "修改二级密码", f"确定修改「{user.get('username','')}」的二级密码吗？",
                 self._do_change_out_password, user['user_id'], pwd,
                 success_msg="二级密码修改成功", loading_msg="修改中...")
-        self.form_dialog(f"修改二级密码 - {user.get('username','')}", fields, on_submit)
+
+        dlg = ft.AlertDialog(
+            title=ft.Text(f"修改二级密码 - {user.get('username','')}",
+                          size=16, weight=ft.FontWeight.BOLD),
+            content=ft.Container(
+                content=ft.Column([new_pwd, confirm_pwd], spacing=10, tight=True),
+                width=360, padding=4),
+            actions=[
+                ft.TextButton("取消", on_click=lambda e: self._close_dialog(dlg)),
+                ft.ElevatedButton("保存", on_click=do_submit,
+                                  style=ft.ButtonStyle(bgcolor=ft.Colors.BLUE_600,
+                                                       color=ft.Colors.WHITE)),
+            ],
+        )
+        self.page.open(dlg)
 
     async def _do_change_out_password(self, user_id, new_pwd):
         h1 = hashlib.md5(new_pwd.encode()).hexdigest()
         hashed = hashlib.md5(h1.encode()).hexdigest()
-        self.db.execute("UPDATE users SET out_password=? WHERE user_id=?", [hashed, user_id])
+        await asyncio.to_thread(
+            self.db.execute, "UPDATE users SET out_password=? WHERE user_id=?", [hashed, user_id])
         self._log_operation("change_out_password", "user", target_id=user_id)
         await self._load_users()
 
@@ -741,32 +796,69 @@ class UserManagementTab(AdminBaseTab):
         status_opts = [f"{k}:{v}" for k, v in STATUS_MAP.items()]
         cur_status = user.get('user_status', 0)
         cur = f"{cur_status}:{_status_name(cur_status)}"
-        fields = [("账户状态", "user_status", cur, status_opts)]
-        def on_submit(data):
-            st = int(str(data['user_status']).split(':')[0])
+        if cur not in status_opts:
+            status_opts.append(cur)
+        # 同修改密码：不用 form_dialog，避免“确认框套确认框”和线程里弹窗。
+        status_dd = ft.Dropdown(
+            label="账户状态", value=cur, border_radius=8, expand=True,
+            options=[ft.dropdown.Option(o) for o in status_opts])
+
+        def do_submit(e):
+            picked = status_dd.value or ""
+            if not picked:
+                self.snack("请选择账户状态")
+                return
+            try:
+                st = int(picked.split(':', 1)[0])
+            except ValueError:
+                self.snack("状态值无效")
+                return
+            if st == cur_status:
+                self.snack("状态未变化")
+                return
             st_name = STATUS_MAP.get(st, f'状态{st}')
+            self._close_dialog(dlg)
             self.confirm_and_run(
                 "变更状态", f"确定将「{user.get('username','')}」的状态变更为「{st_name}」吗？",
                 self._do_change_status, user['user_id'], st,
                 success_msg=f"状态已变更为{st_name}", loading_msg="变更中...")
-        self.form_dialog(f"变更状态 - {user.get('username','')}", fields, on_submit)
+
+        dlg = ft.AlertDialog(
+            title=ft.Text(f"变更状态 - {user.get('username','')}",
+                          size=16, weight=ft.FontWeight.BOLD),
+            content=ft.Container(
+                content=ft.Column([status_dd], spacing=10, tight=True),
+                width=340, padding=4),
+            actions=[
+                ft.TextButton("取消", on_click=lambda e: self._close_dialog(dlg)),
+                ft.ElevatedButton("保存", on_click=do_submit,
+                                  style=ft.ButtonStyle(bgcolor=ft.Colors.BLUE_600,
+                                                       color=ft.Colors.WHITE)),
+            ],
+        )
+        self.page.open(dlg)
 
     async def _do_change_status(self, user_id, status):
-        # 查询修改前状态
-        try:
-            old = self.db.fetch_one("SELECT user_status FROM users WHERE user_id=?", [user_id])
-            old_status = old['user_status'] if old else None
-        except Exception:
-            old_status = None
-        self.db.execute("UPDATE users SET user_status=? WHERE user_id=?", [status, user_id])
+        admin_name = getattr(self.page, '_user_data', {}).get('username', '管理员')
+
+        def _work():
+            # 查询+更新+通知一起放线程，避免三次往返期间页面冻结
+            try:
+                old = self.db.fetch_one("SELECT user_status FROM users WHERE user_id=?", [user_id])
+                old_status = old['user_status'] if old else None
+            except Exception:
+                old_status = None
+            self.db.execute("UPDATE users SET user_status=? WHERE user_id=?", [status, user_id])
+            old_name = _status_name(old_status) if old_status is not None else '未知'
+            self.db.add_user_message(user_id, '账户状态变更',
+                                     f'{admin_name} 将你的账户状态从「{old_name}」变更为「{_status_name(status)}」', 'system')
+            return old_status
+
+        old_status = await asyncio.to_thread(_work)
         self._log_operation("change_status", "user", target_id=user_id,
                             details=f"变更为:{_status_name(status)}",
                             before_state={'user_status': old_status, 'status_name': _status_name(old_status) if old_status is not None else None},
                             after_state={'user_status': status, 'status_name': _status_name(status)})
-        old_name = _status_name(old_status) if old_status is not None else '未知'
-        admin_name = getattr(self.page, '_user_data', {}).get('username', '管理员')
-        self.db.add_user_message(user_id, '账户状态变更',
-            f'{admin_name} 将你的账户状态从「{old_name}」变更为「{_status_name(status)}」', 'system')
         await self._load_users()
 
     # ---------- 删除用户 ----------
@@ -779,37 +871,53 @@ class UserManagementTab(AdminBaseTab):
     async def _do_delete_user(self, user_id):
         # 查询删除前用户信息
         try:
-            old_user = self.db.fetch_one("SELECT user_id, username, user_type, user_status FROM users WHERE user_id=?", [user_id])
+            old_user = await asyncio.to_thread(
+                self.db.fetch_one,
+                "SELECT user_id, username, user_type, user_status FROM users WHERE user_id=?",
+                [user_id])
         except Exception:
             old_user = None
-        # foreign key mismatch 是 schema 级错误（user_tasks 引用列无 UNIQUE），
-        # 即使用户无关联记录也会报，需临时关闭外键检查
-        try:
-            self.db.execute("PRAGMA foreign_keys = OFF")
-        except Exception:
-            pass
-        try:
-            related_tables = [
-                "words_answer_records", "user_chinese_culture_answer_history",
-                "user_chinese_culture_questions_history", "user_chinese_culture_answer_summary",
-                "chinese_sentences_history", "user_items", "score_record",
-                "reward_histories", "item_operation_history", "tasks",
-                "user_tasks", "test_config", "practice_control", "User_time_Limits",
-                "user_words", "user_mistake_stats",
-            ]
-            for tbl in related_tables:
+
+        # 与桌面端 delete_user 口径一致：所有带 user_id 的表都要清。
+        # 原来只列了 16 张，user_stats / user_sessions / exchange_history / lottery_records
+        # 等 20 多张会留下孤儿记录（统计串号、登录态残留）。
+        related_tables = [
+            "TIME_Z_jilu", "TIME_sy", "User_time_Limits", "chinese_sentences_history",
+            "coupon_usage_history", "evaluation_score_record", "exchange_history",
+            "free_lottery_counts", "free_lottery_gained_history", "item_operation_history",
+            "item_reward_logs", "lottery_records", "practice_control", "reward_distribution",
+            "reward_histories", "score_record", "star_change_records", "tasks",
+            "test_config", "time_jilu", "upgrade_records", "use_computer_time_records",
+            "user__play_game_history", "user_answer_history",
+            "user_chinese_culture_answer_history", "user_chinese_culture_answer_summary",
+            "user_chinese_culture_questions_history", "user_correct_summary", "user_items",
+            "user_mistake_stats", "user_play_count_control", "user_reward_stats",
+            "user_sessions", "user_stats", "user_study_days", "user_tasks",
+            "user_word_daily", "user_words", "user_words1", "words_answer_records",
+            "wrong_questions", "user_messages", "experience_records",
+        ]
+        stmts = [(f'DELETE FROM "{t}" WHERE user_id=?', [user_id]) for t in related_tables]
+        stmts.append(("DELETE FROM users WHERE user_id=?", [user_id]))
+
+        def _purge():
+            # 一次 pipeline 发完：逐条发要 40 多次往返，界面会卡半分钟
+            if hasattr(self.db, "execute_batch_statements"):
+                return self.db.execute_batch_statements(stmts)
+            errs = []
+            for sql, params in stmts:
                 try:
-                    self.db.execute(f"DELETE FROM {tbl} WHERE user_id=?", [user_id])
-                except Exception:
-                    pass
-            self.db.execute("DELETE FROM users WHERE user_id=?", [user_id])
-            self._log_operation("delete_user", "user", target_id=user_id,
-                                target_name=old_user['username'] if old_user else '',
-                                details="级联删除相关记录",
-                                before_state=dict(old_user) if old_user else None)
-        finally:
-            try:
-                self.db.execute("PRAGMA foreign_keys = ON")
-            except Exception:
-                pass
+                    self.db.execute(sql, params)
+                except Exception as e:
+                    errs.append(f"{sql[:40]}: {e}")
+            return errs
+
+        errors = await asyncio.to_thread(_purge)
+        self._log_operation("delete_user", "user", target_id=user_id,
+                            target_name=old_user['username'] if old_user else '',
+                            details="级联删除相关记录",
+                            before_state=dict(old_user) if old_user else None)
         await self._load_users()
+        # user_words1/TIME_Z_jilu 这类历史表在部分库中不存在，报 no such table 属正常
+        real_errors = [e for e in errors if 'no such table' not in str(e).lower()]
+        if real_errors:
+            self.snack(f"用户已删除，但有 {len(real_errors)} 张关联表清理失败，请检查")

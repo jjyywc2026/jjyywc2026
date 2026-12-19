@@ -222,18 +222,32 @@ class MessageAdminTab(AdminBaseTab):
             try:
                 admin_name = getattr(self.page, '_user_data', {}).get('username', '管理员')
                 if target_uid == 0:
-                    # 全部用户：逐个发送
-                    users = self.db.fetch_all("SELECT user_id FROM users")
-                    count = 0
-                    for u in users or []:
-                        self.db.add_user_message(u['user_id'], title, content, msg_type)
-                        count += 1
+                    # 全部用户：逐个发送。放线程里跑，否则 N 次网络往返会把界面卡死；
+                    # add_user_message 失败时返回 False，必须统计，不能一律报"已发送"。
+                    def _broadcast():
+                        users = self.db.fetch_all("SELECT user_id FROM users") or []
+                        ok_n = fail_n = 0
+                        for u in users:
+                            if self.db.add_user_message(u['user_id'], title, content, msg_type):
+                                ok_n += 1
+                            else:
+                                fail_n += 1
+                        return ok_n, fail_n
+
+                    count, fail_count = await asyncio.to_thread(_broadcast)
                     self._log_operation("send_announcement", "user_messages",
                                         target_id="all", target_name=f"全部{count}人",
                                         details=f"[{msg_type}]{title}")
-                    self.snack(f"已发送给全部 {count} 个用户")
+                    if fail_count:
+                        self.snack(f"已发送 {count} 人，{fail_count} 人失败（请检查网络后重发）")
+                    else:
+                        self.snack(f"已发送给全部 {count} 个用户")
                 else:
-                    self.db.add_user_message(target_uid, title, content, msg_type)
+                    ok = await asyncio.to_thread(
+                        self.db.add_user_message, target_uid, title, content, msg_type)
+                    if not ok:
+                        self.snack("发送失败：消息写入数据库未成功，请检查网络后重试")
+                        return
                     uname = ''
                     for u in self._users:
                         if u['user_id'] == target_uid:
