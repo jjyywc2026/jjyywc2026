@@ -4,17 +4,27 @@ from datetime import datetime, timedelta
 import asyncio
 from .base import AdminBaseTab
 
+# 机器状态中文名（与远程控制模块口径保持一致）
+_MACHINE_STATUS_TEXT = {
+    'active': '使用中', 'idle': '空闲', 'locked': '锁屏',
+    'login_screen': '登录页', 'offline': '离线', 'unknown': '未知',
+}
+
 
 class MessageAdminTab(AdminBaseTab):
-    """消息公告发送模块：给指定用户或全部用户发送系统消息"""
+    """消息公告发送模块：给指定用户、指定机器或全部用户发送系统消息"""
 
     def __init__(self, page):
         super().__init__(page)
         self._user_dd = None
+        self._machine_dd = None
+        self._machine_hint = None
         self._title_tf = None
         self._content_tf = None
         self._list_view = None
         self._users = []
+        # [(machine_id, hostname, status, current_user_id, current_username)]
+        self._machines = []
 
     def build(self):
         # 用户下拉
@@ -25,6 +35,24 @@ class MessageAdminTab(AdminBaseTab):
             expand=True,
             options=[],
         )
+        # 目标机器下拉（参照远程控制模块：不选=按用户投递）
+        self._machine_dd = ft.Dropdown(
+            label="目标机器（可选）",
+            hint_text="不选 = 按用户投递",
+            border_radius=8,
+            expand=True,
+            options=[],
+            value="",
+            on_change=self._on_machine_change,
+        )
+        self._machine_hint = ft.Text("", size=9, color=ft.Colors.GREY_600,
+                                     visible=False, no_wrap=False)
+        machine_row = ft.Row([
+            ft.Container(content=self._machine_dd, expand=True),
+            ft.IconButton(ft.Icons.REFRESH, icon_size=18, tooltip="刷新机器列表",
+                          on_click=lambda e: self.page.run_task(self._reload_machines, True)),
+        ], spacing=2, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
         # 消息类型
         self._type_dd = ft.Dropdown(
             label="消息类型",
@@ -78,6 +106,8 @@ class MessageAdminTab(AdminBaseTab):
                             color=ft.Colors.BLUE_800),
                 ], spacing=6),
                 self._user_dd,
+                machine_row,
+                self._machine_hint,
                 self._type_dd,
                 self._title_tf,
                 self._content_tf,
@@ -105,8 +135,78 @@ class MessageAdminTab(AdminBaseTab):
         if not raw:
             return ''
         return str(raw)[:19].replace('T', ' ')
+
+    # ---------------- 机器列表（参照 remote_control 的口径） ----------------
+    async def _reload_machines(self, update=False):
+        """从 machine_status 拉机器列表；失败按空列表处理，不发消息也不报错"""
+        def _query():
+            try:
+                return self.db.fetch_all(
+                    "SELECT machine_id, hostname, status, current_user_id, current_username "
+                    "FROM machine_status ORDER BY last_heartbeat DESC"), None
+            except Exception as e:
+                return None, str(e)
+        rows, err = await asyncio.to_thread(_query)
+        if err:
+            self._machines = []
+        else:
+            self._machines = [
+                (r.get('machine_id', '') or '', r.get('hostname', '') or '?',
+                 r.get('status', '') or 'unknown',
+                 r.get('current_user_id', 0) or 0,
+                 r.get('current_username', '') or '')
+                for r in (rows or []) if (r.get('machine_id') or '')
+            ]
+        self._refresh_machine_options()
+        if update:
+            try:
+                self.page.update()
+            except Exception:
+                pass
+
+    def _refresh_machine_options(self):
+        if self._machine_dd is None:
+            return
+        opts = [ft.dropdown.Option(key="", text="不指定（按用户投递）")]
+        for mid, hname, status, cuid, cuname in self._machines:
+            st = _MACHINE_STATUS_TEXT.get(status, status or '未知')
+            who = f"{cuname}(uid={cuid})" if cuid else "未登录"
+            opts.append(ft.dropdown.Option(key=mid, text=f"{hname} · {st} · {who}"))
+        self._machine_dd.options = opts
+        # 选中的机器已不在列表里（换机/下线被清理）→ 清空，避免投给不存在的机器
+        cur = self._machine_dd.value or ""
+        if cur and all(m[0] != cur for m in self._machines):
+            self._machine_dd.value = ""
+        self._apply_machine_state()
+
+    def _machine_hostname(self, machine_id):
+        for mid, hname, status, cuid, cuname in self._machines:
+            if mid == machine_id:
+                return hname
+        return (machine_id or '')[:12]
+
+    def _apply_machine_state(self):
+        """选了机器就停用「接收用户」：机器消息按机器投递，跟用户选择无关"""
+        mid = (self._machine_dd.value or "") if self._machine_dd else ""
+        if mid:
+            self._user_dd.disabled = True
+            self._machine_hint.value = (
+                f"投递目标：{self._machine_hostname(mid)}（该机所有人可见，未登录也能收到；"
+                f"接收用户已停用）")
+            self._machine_hint.visible = True
+        else:
+            self._user_dd.disabled = False
+            self._machine_hint.visible = False
+
+    def _on_machine_change(self, e=None):
+        self._apply_machine_state()
+        try:
+            self.page.update()
+        except Exception:
+            pass
+
+    # ---------------- 数据加载 ----------------
     async def _reload(self):
-        import asyncio
         await asyncio.sleep(0.05)
         # 加载用户列表
         def _query_users():
@@ -121,18 +221,31 @@ class MessageAdminTab(AdminBaseTab):
                                text=f"{u['user_id']}:{u.get('username','')}")
             for u in self._users
         ]
+        # 加载机器列表
+        await self._reload_machines(update=False)
         # 加载最近发送记录
         def _query_msgs():
-            return self.db.fetch_all(
-                """SELECT m.*, u.username
-                   FROM (SELECT * FROM user_messages
-                         ORDER BY created_at DESC LIMIT 50) m
-                   LEFT JOIN users u ON m.user_id=u.user_id
-                   ORDER BY m.created_at DESC""")
+            try:
+                return self.db.fetch_all(
+                    """SELECT m.*, u.username, ms.hostname AS machine_hostname
+                       FROM (SELECT * FROM user_messages
+                             ORDER BY created_at DESC LIMIT 50) m
+                       LEFT JOIN users u ON m.user_id=u.user_id
+                       LEFT JOIN machine_status ms ON m.machine_id=ms.machine_id
+                       ORDER BY m.created_at DESC""")
+            except Exception:
+                # machine_status 缺失/异常时退回不带机器名的查询，保证列表照样能看
+                return self.db.fetch_all(
+                    """SELECT m.*, u.username, '' AS machine_hostname
+                       FROM (SELECT * FROM user_messages
+                             ORDER BY created_at DESC LIMIT 50) m
+                       LEFT JOIN users u ON m.user_id=u.user_id
+                       ORDER BY m.created_at DESC""")
         msgs = await asyncio.to_thread(_query_msgs)
         self._render_list(msgs or [])
         try:
             self._user_dd.update()
+            self._machine_dd.update()
             self._list_view.update()
         except Exception:
             pass
@@ -160,7 +273,16 @@ class MessageAdminTab(AdminBaseTab):
         tiles = []
         for m in msgs:
             uid = m.get('user_id', 0)
-            uname = m.get('username', '') or (f"用户{uid}" if uid else "全部用户")
+            mid = m.get('machine_id', '') or ''
+            mhost = m.get('machine_hostname', '') or ''
+            # 接收方文案：机器定向（user_id=-1）/ 用户在机器上 / 纯用户或全部
+            if uid == -1 and mid:
+                uname = f"🖥 {mhost or mid[:12]} · 该机所有人（含未登录）"
+            elif mid:
+                base = m.get('username', '') or (f"用户{uid}" if uid else "全部用户")
+                uname = f"{base} @ 🖥 {mhost or mid[:12]}"
+            else:
+                uname = m.get('username', '') or (f"用户{uid}" if uid else "全部用户")
             title = m.get('title', '')
             content = m.get('content', '') or ''
             mtype = m.get('message_type', 'system')
@@ -201,10 +323,34 @@ class MessageAdminTab(AdminBaseTab):
             ))
         self._list_view.controls = tiles
 
+    def _clear_inputs(self):
+        self._title_tf.value = ''
+        self._content_tf.value = ''
+        try:
+            self._title_tf.update()
+            self._content_tf.update()
+        except Exception:
+            pass
+
+    # ---------------- 发送 ----------------
     def _on_send(self, e=None):
-        uid_str = self._user_dd.value
+        mid = (self._machine_dd.value or '').strip() if self._machine_dd else ''
         title = (self._title_tf.value or '').strip()
         content = (self._content_tf.value or '').strip()
+        msg_type = self._type_dd.value or 'announcement'
+
+        # 选了机器：只走机器定向，用户下拉不参与校验
+        if mid:
+            if not title:
+                self.snack("请输入消息标题")
+                return
+            if not content:
+                self.snack("请输入消息内容")
+                return
+            self.page.run_task(self._do_send_machine, mid, title, content, msg_type)
+            return
+
+        uid_str = self._user_dd.value
         if not uid_str:
             self.snack("请选择接收用户")
             return
@@ -215,7 +361,6 @@ class MessageAdminTab(AdminBaseTab):
             self.snack("请输入消息内容")
             return
         target_uid = int(uid_str)
-        msg_type = self._type_dd.value or 'announcement'
 
         async def _do_send():
             self._show_refresh_loading("发送中...")
@@ -258,13 +403,7 @@ class MessageAdminTab(AdminBaseTab):
                                         details=f"[{msg_type}]{title}")
                     self.snack(f"已发送给 {uname or target_uid}")
                 # 清空输入
-                self._title_tf.value = ''
-                self._content_tf.value = ''
-                try:
-                    self._title_tf.update()
-                    self._content_tf.update()
-                except Exception:
-                    pass
+                self._clear_inputs()
                 await self._reload()
             except Exception as ex:
                 self.snack(f"发送失败: {ex}")
@@ -272,3 +411,24 @@ class MessageAdminTab(AdminBaseTab):
                 self._hide_refresh_loading()
 
         self.page.run_task(_do_send)
+
+    async def _do_send_machine(self, machine_id, title, content, msg_type):
+        """投递给指定机器：一条记录（user_id=-1 + machine_id），该机所有人可见"""
+        hname = self._machine_hostname(machine_id)
+        self._show_refresh_loading("发送中...")
+        try:
+            ok = await asyncio.to_thread(
+                self.db.add_machine_message, machine_id, title, content, msg_type)
+            if not ok:
+                self.snack("发送失败：消息写入数据库未成功，请检查网络后重试")
+                return
+            self._log_operation("send_machine_message", "user_messages",
+                                target_id=machine_id, target_name=hname,
+                                details=f"[{msg_type}]{title} → 机器 {hname}")
+            self.snack(f"已发送到机器「{hname}」（该机所有人可见）")
+            self._clear_inputs()
+            await self._reload()
+        except Exception as ex:
+            self.snack(f"发送失败: {ex}")
+        finally:
+            self._hide_refresh_loading()

@@ -619,6 +619,112 @@ def _reconcile_answer_records(conn, turso, schema, max_days=20):
 
 
 # ---------- 主同步 ----------
+def recompute_local_tiers(conn, now=None, user_id=None):
+    """
+    在手机端本地重算五档（与桌面端共用同一份 tier_engine）。
+
+    为什么手机也要算：桌面端不打开时，云端 user_words 就是旧快照，
+    只读端的档位会一直停在上次判定那天。这里用本地已同步的全部作答
+    重算一遍并写本地表，保证"只看手机"时档位也是最新的。
+
+    只写本地 user_words，不回写云端（云端由桌面端负责）。
+    返回 (重算词数, 耗时秒)。
+    """
+    import time as _t
+    t0 = _t.time()
+    try:
+        import tier_engine as _te
+    except Exception as e:
+        print(f"[tier] 引擎不可用，跳过本地重算: {e}")
+        return 0, 0.0
+    if now is None:
+        now = datetime.datetime.now()
+
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(user_words)")}
+    need = {"mastery_status", "mastery_score"}
+    if not need.issubset(cols):
+        print("[tier] 本地 user_words 缺档位列，跳过")
+        return 0, 0.0
+    set_parts = ["mastery_status = ?", "mastery_score = ?"]
+    if "tier_a" in cols:
+        set_parts.append("tier_a = ?")
+    if "tier_gap" in cols:
+        set_parts.append("tier_gap = ?")
+    if "next_check_at" in cols:
+        set_parts.append("next_check_at = ?")
+    if "consecutive_fail" in cols:
+        set_parts.append("consecutive_fail = ?")
+    if "tier_eval_upto" in cols:
+        set_parts.append("tier_eval_upto = ?")
+    sql = "UPDATE user_words SET " + ", ".join(set_parts) + " WHERE user_id = ? AND word_id = ?"
+
+    # 设备时间校准：手机时钟比真实时间慢时，F 项会被算成“很久没练”，
+    # 全库分数一起虚低、大批词掉回初始期。用最后一题的作答时间兜底下限。
+    try:
+        _row = conn.execute(
+            "SELECT MAX(answer_time) FROM words_answer_records"
+            + (" WHERE user_id = ?" if user_id is not None else ""),
+            ((user_id,) if user_id is not None else ())).fetchone()
+        _last = _te._as_dt(_row[0]) if _row and _row[0] else None
+        if _last and _last > now:
+            print(f"[tier] 设备时间 {now:%Y-%m-%d %H:%M} 早于最后作答 {_last:%Y-%m-%d %H:%M}，"
+                  f"按最后作答时刻计算")
+            now = _last
+    except Exception:
+        pass
+    if user_id is None:
+        uids = [r[0] for r in conn.execute(
+            "SELECT DISTINCT user_id FROM words_answer_records")]
+    else:
+        uids = [user_id]
+
+    total = 0
+    ev = {}
+    for uid in uids:
+        ev.clear()
+        for r in conn.execute(
+                "SELECT word_id, answer_time, is_correct, COALESCE(used_clue,0) "
+                "FROM words_answer_records WHERE user_id = ? "
+                "ORDER BY word_id, answer_time", (uid,)):
+            dt = _te._as_dt(r[1])
+            if dt is None:
+                continue
+            ev.setdefault(int(r[0]), []).append(
+                (dt, _te._truthy(r[2]), _te._truthy(r[3])))
+        if not ev:
+            continue
+        stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+        rows = []
+        for wid, events in ev.items():
+            res = _te.evaluate(events, now)
+            vals = [res["tier"], res["score"]]
+            if "tier_a" in cols:
+                vals.append(round(res["A"], 4))
+            if "tier_gap" in cols:
+                vals.append(int(res["gap"]))
+            if "next_check_at" in cols:
+                vals.append(res["next_check_at"])
+            if "consecutive_fail" in cols:
+                vals.append(int(res["streak"]))
+            if "tier_eval_upto" in cols:
+                vals.append(stamp)
+            vals.extend([uid, wid])
+            rows.append(tuple(vals))
+        conn.executemany(sql, rows)
+        conn.commit()
+        total += len(rows)
+    cost = _t.time() - t0
+    # 刚算完就清 5 分钟缓存，否则同步后进页面还会看到上一轮的旧档位
+    try:
+        from pages.word_scoring import clear_score_cache
+        for uid in uids:
+            clear_score_cache(uid)
+    except Exception:
+        pass
+    print(f"[tier] 本地重算完成：{total} 词，{cost:.2f}s，引擎 {_te.TIER_ENGINE_VERSION}")
+    return total, cost
+
+
 def sync_to_local(timeout=120, force_refresh_schema=False):
     """
     同步云端数据到本地SQLite（批量请求版）
@@ -739,6 +845,7 @@ def sync_to_local(timeout=120, force_refresh_schema=False):
             # 5. 串行写入（查询失败的表跳过，保留旧数据）
             total = 0
             ok_tables = set()
+            ans_added = 0        # 本轮新写入的作答行，用于决定要不要重算档位
             for idx, (table, mode) in enumerate(table_order):
                 rows = all_rows[idx] if idx < len(all_rows) else None
                 if rows is None:
@@ -756,6 +863,8 @@ def sync_to_local(timeout=120, force_refresh_schema=False):
                     print(f"[sync] {table}: {cnt} 行 (增量)")
                 total += cnt
                 ok_tables.add(table)
+                if table == "words_answer_records":
+                    ans_added = cnt
 
             # 6. 建本地索引
             _ensure_local_indexes(conn)
@@ -768,6 +877,34 @@ def sync_to_local(timeout=120, force_refresh_schema=False):
                     max_days=20)
             except Exception as e:
                 print(f"[sync] 作答对账跳过: {e}")
+
+            # 6.2 本地重算五档：桌面端不开时，云端就是旧快照，
+            #     这里用刚同步下来的作答在手机上自己算一遍（同一份 tier_engine）
+            #     两个前置条件，缺一不重算：
+            #       ① 作答表本轮必须真的拉成功，否则本地是旧作答，
+            #          重算会把刚同步到的档位用旧数据覆盖掉，越算越错；
+            #       ② 要么本轮有新作答，要么今天还没算过、或引擎版本换了
+            #          （分数里的 F 项按天衰减，跨天必须重算；同日重复同步可省 3 秒）。
+            try:
+                import tier_engine as _te_ver
+                cur_ver = _te_ver.TIER_ENGINE_VERSION
+            except Exception:
+                cur_ver = ""
+            today = now_str[:10]
+            fresh_enough = (ans_added > 0
+                            or state.get("tier_calc_day") != today
+                            or state.get("tier_calc_ver") != cur_ver)
+            if "words_answer_records" not in ok_tables:
+                print("[sync] 作答表本轮未更新，跳过本地重算（保留云端同步来的档位）")
+            elif not fresh_enough:
+                print(f"[sync] 今天({today})已重算过且无新作答，跳过本地重算")
+            else:
+                try:
+                    recompute_local_tiers(conn)
+                    state["tier_calc_day"] = today
+                    state["tier_calc_ver"] = cur_ver
+                except Exception as e:
+                    print(f"[sync] 本地重算档位跳过: {e}")
 
             # 7. 记录各类拉取时间（只记成功的，失败下轮会重试）
             if diag_due and all(t in ok_tables for t in DIAG_TABLES if t in schemas):
@@ -805,6 +942,7 @@ def force_full_sync(timeout=120):
                     all_rows[i] = _fetch_table_retry(turso, tbl, statements[i][0], [])
 
             total = 0
+            ok_tables = set()
             for idx, table in enumerate(fetch_tables):
                 if table not in schemas:
                     continue
@@ -816,10 +954,20 @@ def force_full_sync(timeout=120):
                 _create_table_local(conn, table, schema)
                 cnt = _replace_rows(conn, table, rows, schema)
                 total += cnt
+                ok_tables.add(table)
                 print(f"[sync-full] {table}: {cnt} 行")
 
             _ensure_local_indexes(conn)
             _save_schema_cache(schemas)
+            # 全量是覆盖式写入：云端 user_words 可能是旧快照，
+            # 覆盖完必须用本地作答重算一遍，否则档位会被拉回旧值
+            if "words_answer_records" in ok_tables:
+                try:
+                    recompute_local_tiers(conn)
+                except Exception as e:
+                    print(f"[sync-full] 本地重算档位跳过: {e}")
+            else:
+                print("[sync-full] 作答表未拉到，跳过本地重算")
             state = _load_state()
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             state["last_sync"] = now_str

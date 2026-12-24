@@ -72,12 +72,15 @@ def is_mastered(status):
 
 
 def clear_score_cache(user_id=None):
-    """清除档位缓存（切换用户时调用）"""
+    """清除档位缓存（切换用户 / 本地重算档位后调用）"""
     for cache in (_SCORE_CACHE, _DETAIL_CACHE):
         if user_id is None:
             cache.clear()
         else:
-            cache.pop(user_id, None)
+            # _SCORE_CACHE 的键是 (user_id, 引擎版本)，_DETAIL_CACHE 的键是 user_id
+            for k in [k for k in list(cache.keys())
+                      if k == user_id or (isinstance(k, tuple) and k and k[0] == user_id)]:
+                cache.pop(k, None)
 
 
 def _to_int(v, default=None):
@@ -103,7 +106,12 @@ def load_user_tiers(db, user_id):
     if user_id is None:
         return {}
     now = time.time()
-    cached = _SCORE_CACHE.get(user_id)
+    try:
+        from tier_engine import TIER_ENGINE_VERSION as _eng
+    except Exception:
+        _eng = "0"
+    ckey = (user_id, _eng)
+    cached = _SCORE_CACHE.get(ckey)
     if cached and now - cached[0] < _CACHE_TTL:
         return cached[1]
 
@@ -129,7 +137,7 @@ def load_user_tiers(db, user_id):
         # 异常结果不缓存，等下次重试
         return result
 
-    _SCORE_CACHE[user_id] = (now, result)
+    _SCORE_CACHE[ckey] = (now, result)
     return result
 
 

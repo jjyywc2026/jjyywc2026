@@ -354,6 +354,27 @@ class TursoClient:
             print(f"[user_messages] 添加失败: {e}")
             return False
 
+    def add_machine_message(self, machine_id, title, content='', message_type='system'):
+        """投递给指定机器：user_id=-1 + machine_id。
+
+        客户端 message_notifier 的「本机定向」分支就是 user_id=-1 AND machine_id=本机，
+        所以这条消息在这台电脑上谁都能看到（未登录也弹），换到别的机器看不到。
+        不能写成 user_id=某学生：那会变成账号消息，学生换机也能看到、别人坐着却看不到。
+        """
+        try:
+            if not machine_id:
+                return False
+            now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            self.execute(
+                "INSERT INTO user_messages (user_id, machine_id, title, content, message_type, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (-1, machine_id, title, content, message_type, now)
+            )
+            return True
+        except Exception as e:
+            print(f"[user_messages] 机器消息添加失败: {e}")
+            return False
+
     def mark_message_read(self, user_id, message_id):
         """标记单条消息为已读"""
         try:
