@@ -2,10 +2,20 @@ import os
 import asyncio
 import json
 import shutil
+import threading
 import flet as ft
 from auth import AuthService, save_login_config, load_login_config
 from app_paths import get_app_dir
-from sync_http import sync_to_local  # HTTP同步到本地SQLite
+from sync_http import sync_fast, sync_heavy, local_cache_ready
+
+def _heavy_sync_bg():
+    """登录后台补大表：分片 + 断点，手机断网被杀也不丢进度"""
+    try:
+        ok, msg = sync_heavy()
+        print(f"[login] 后台大表同步: {msg}")
+    except Exception as e:
+        print(f"[login] 后台大表同步异常: {e}")
+
 
 class LoginPage:
     def __init__(self, page: ft.Page, on_success_callback):
@@ -337,18 +347,36 @@ class LoginPage:
             sync_enabled = 1
         if sync_enabled:
             if hasattr(self.page, 'loading_overlay'):
-                self.page.loading_overlay.show("正在同步数据...")
+                self.page.loading_overlay.show("正在同步基础数据...")
             try:
+                # 只等小表：几秒级。大表（十几万行作答）交给后台分片补，
+                # 否则手机上要 10 分钟，登录框一直转、进去还是一片空。
                 sync_ok, sync_msg = await asyncio.wait_for(
-                    asyncio.to_thread(sync_to_local, 120), timeout=130)
-                print(f"[login] 同步结果: {sync_msg}")
+                    asyncio.to_thread(sync_fast, 40), timeout=45)
+                print(f"[login] 小表同步: {sync_msg}")
             except asyncio.TimeoutError:
-                print("[login] 同步超时(130s)，跳过同步继续登录")
+                sync_ok, sync_msg = False, "基础同步超时"
+                print("[login] 小表同步超时(45s)，先进入，后台继续")
             except Exception as e:
-                print(f"[login] 同步异常: {e}")
+                sync_ok, sync_msg = False, f"同步异常: {e}"
+                print(f"[login] 小表同步异常: {e}")
             finally:
                 if hasattr(self.page, 'loading_overlay'):
                     self.page.loading_overlay.hide()
+
+            # 后台补大表（作答/中文历史/每日统计）：分片 + 断点，中断了下次接着补
+            try:
+                threading.Thread(target=_heavy_sync_bg, daemon=True).start()
+            except Exception as e:
+                print(f"[login] 后台同步启动失败: {e}")
+
+            # 小表都没拿到档位数据时明确告知，别让人对着空页面
+            try:
+                uid = user_data.get('id') if user_data else None
+                if not local_cache_ready(uid):
+                    self.tip.value = "⚠️ 学习数据还在同步，页面可能暂时为空，稍后下拉刷新"
+            except Exception:
+                pass
         else:
             print("[login] 同步已关闭，跳过")
 

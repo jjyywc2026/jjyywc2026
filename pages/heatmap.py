@@ -4,6 +4,8 @@ import datetime
 import asyncio
 import time
 
+from pages.word_scoring import data_version as _data_version
+
 
 # ========== 配色系统 ==========
 class _C:
@@ -38,6 +40,7 @@ class HeatmapPage:
         self.mode_buttons = {}
         self._daily_cache = {}   # {year: (timestamp, {date: count})}  5分钟TTL
         self._cache_ttl = 300    # 5分钟
+        self._daily_ver = None   # 缓存对应的数据版本号（同步后失效）
         self._user_name_ref = None  # 用户名Text引用，切换用户时更新
         self._year_sheet = None
         self._year_ref = None
@@ -84,6 +87,10 @@ class HeatmapPage:
     def _get_daily_data(self, year):
         """按天聚合学习次数：优先 user_word_daily，不一致时回退 words_answer_records"""
         now = time.time()
+        ver = _data_version()
+        if self._daily_ver != ver:
+            self._daily_cache.clear()
+            self._daily_ver = ver
         if year in self._daily_cache:
             ts, data = self._daily_cache[year]
             if now - ts < self._cache_ttl:

@@ -3,7 +3,7 @@ import flet as ft
 import time
 import asyncio
 from colorsys import hsv_to_rgb
-from pages.word_scoring import load_user_tiers, is_mastered
+from pages.word_scoring import load_user_tiers, is_mastered, data_version
 
 
 # ========== 配色 ==========
@@ -77,6 +77,7 @@ class BarChartPage:
         self._word_cache = {}          # {(grade,unit,vol): (ts, {cat:[...]})}
         self._score_cache = {}         # {cache_key: (ts, {wid:(score,status)})}
         self._cache_ttl = 300          # 5分钟
+        self._cache_ver = None         # 缓存对应的数据版本号（同步后失效）
 
     # ================================================================
     # 数据库查询
@@ -88,10 +89,21 @@ class BarChartPage:
     # ================================================================
     # 掌握档位（只读 user_words，不重算）
     # ================================================================
+    def _sync_cache_version(self):
+        """同步/重算后数据版本变化 → 立刻丢页面缓存，不用干等 5 分钟"""
+        ver = data_version()
+        if self._cache_ver != ver:
+            self._score_cache.clear()
+            self._unit_cache.clear()
+            self._word_cache.clear()
+            self._grade_cache = None
+            self._cache_ver = ver
+
     def _compute_all_scores(self, user_id):
         """读取该用户所有单词档位，带5分钟页面缓存（保留旧方法名兼容调用）"""
         if user_id is None:
             return {}
+        self._sync_cache_version()
         cache_key = f"scores_{user_id}"
         now = time.time()
         if cache_key in self._score_cache:
@@ -181,6 +193,7 @@ class BarChartPage:
 
     def _load_grades(self):
         """从 grades 表加载年级列表 + 各年级总单词数/已掌握数（读 user_words 档位），5分钟缓存"""
+        self._sync_cache_version()
         now = time.time()
         if self._grade_cache is not None:
             ts, items = self._grade_cache
@@ -240,6 +253,7 @@ class BarChartPage:
 
     def _load_units(self, grade):
         """加载某年级各单元（上册/下册）的总单词数/已掌握数，5分钟缓存"""
+        self._sync_cache_version()
         now = time.time()
         if grade in self._unit_cache:
             ts, val = self._unit_cache[grade]
@@ -295,6 +309,7 @@ class BarChartPage:
 
     def _load_words(self, grade, unit_name, volume_type):
         """加载某单元的五档单词详情（读 user_words 档位，包含未学过的单词），5分钟缓存"""
+        self._sync_cache_version()
         key = (grade, unit_name, volume_type)
         now = time.time()
         if key in self._word_cache:

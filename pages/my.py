@@ -305,8 +305,11 @@ class MyPage:
         if hasattr(self.page, 'loading_overlay'):
             self.page.loading_overlay.show("正在同步数据...")
         try:
-            from sync_http import sync_to_local
-            ok, msg = await asyncio.to_thread(sync_to_local, 120)
+            from sync_http import sync_fast, sync_heavy
+            import threading
+            # 小表先同步（秒级，结果立刻可见），大表交后台分片补，不卡住界面
+            ok, msg = await asyncio.to_thread(sync_fast, 40)
+            threading.Thread(target=sync_heavy, kwargs={"timeout": 600}, daemon=True).start()
             # 刷新同步信息显示
             info = self._get_sync_info()
             self._sync_time_ref.value = info["last_sync"]

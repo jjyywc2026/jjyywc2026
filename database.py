@@ -274,6 +274,29 @@ class TursoClient:
             print(f"[TursoDebug] 解析异常: {e}, SQL: {sql[:200]}")
             raise DatabaseError(f"解析数据异常: {str(e)}")
 
+    def fetch_rows_raw(self, sql, params=None):
+        """返回 (列名列表, 值列表) 的元组形式，不构造 dict。
+
+        手机同步大表（十几万行）时用这个：dict 版本峰值内存约 1.3GB，
+        安卓进程扛不住，元组版本只保留值本身。
+        """
+        try:
+            data = self.execute(sql, params)
+            result = self._parse_result(data, sql)
+            cols = result.get("cols", [])
+            rows = result.get("rows", [])
+            col_names = self._get_col_names(sql, cols)
+            conv = self._convert_cell
+            out = []
+            for row in rows:
+                out.append([conv(cell) for cell in row])
+            return col_names, out
+        except DatabaseError:
+            raise
+        except Exception as e:
+            print(f"[TursoDebug] 解析异常: {e}, SQL: {sql[:200]}")
+            raise DatabaseError(f"解析数据异常: {str(e)}")
+
     def fetch_many(self, statements):
         """
         批量执行多条SELECT，一次HTTP请求返回多个结果集。

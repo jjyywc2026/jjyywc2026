@@ -3,7 +3,7 @@ import flet as ft
 import asyncio
 import time
 import datetime
-from pages.word_scoring import load_user_tiers, is_mastered
+from pages.word_scoring import load_user_tiers, is_mastered, data_version
 
 class OverviewPage:
     def __init__(self, page: ft.Page, user_data: dict, selected_user_id, selected_grade):
@@ -75,16 +75,18 @@ class OverviewPage:
         try:
             uid = self.selected_user_id if self.selected_user_id is not None else None
             grade = None if self.selected_grade == '全部' else self.selected_grade
-            # 5分钟缓存：相同用户+年级直接复用
+            # 5分钟缓存：相同用户+年级直接复用（同步后数据版本变化则立即失效）
             now = time.time()
+            ver = data_version()
             if (self._data_cache is not None
                     and self._data_cache[1] == uid
                     and self._data_cache[2] == grade
+                    and self._data_cache[3] == ver
                     and now - self._data_cache[0] < self._cache_ttl):
-                self.data = self._data_cache[3]
+                self.data = self._data_cache[4]
                 return
             self.data = await asyncio.to_thread(self._query_overview, uid, grade)
-            self._data_cache = (now, uid, grade, self.data)
+            self._data_cache = (now, uid, grade, ver, self.data)
         except Exception as e:
             print(f"数据加载异常: {e}")
             if not self.data:
@@ -95,7 +97,7 @@ class OverviewPage:
         return {
             'word_total': 0, 'mastered': 0, 'total_attempts': 0,
             'total_hours': 0, 'total_learned': 0, 'unlearned': 0,
-            'mastery_rate': 0, 'avg_duration': 0, 'clue_dependency': 0,
+            'mastery_rate': 0, 'learn_rate': 0, 'avg_duration': 0, 'clue_dependency': 0,
             'avg_mastery_score': 0, 'daily_avg': 0,
             'best_grade': '无数据', 'worst_grade': '无数据',
             'unmastered': 0, 'avg_accuracy': 0,
@@ -152,7 +154,11 @@ class OverviewPage:
         d['unlearned'] = max(0, d['word_total'] - total_learned)
         d['mastered'] = mastered
         d['unmastered'] = unmastered
-        d['mastery_rate'] = (mastered / total_learned * 100) if total_learned else 0
+        # 掌握率分母统一为“全部词”（与条形图各年级掌握率同一口径）：
+        # 掌握率 = (已精通 + 已掌握) / 全部词。分成两个数另给：已学覆盖率 = 有档位词 / 全部词。
+        word_total = int(d.get('word_total') or 0)
+        d['mastery_rate'] = (mastered / word_total * 100) if word_total else 0
+        d['learn_rate'] = (total_learned / word_total * 100) if word_total else 0
         d['avg_mastery_score'] = avg_score
         d['status_expert'] = status_counts['expert']
         d['status_mastered'] = status_counts['mastered']
@@ -537,7 +543,7 @@ class OverviewPage:
             ("总单词数", self.data.get('word_total', 0), ft.Colors.BLUE_700, ft.Icons.BOOK),
             ("已学词", self.data.get('total_learned', 0), ft.Colors.TEAL_700, ft.Icons.SCHOOL),
             ("已掌握(含精通)", self.data.get('mastered', 0), ft.Colors.GREEN_700, ft.Icons.CHECK_CIRCLE),
-            ("掌握率", f"{self.data.get('mastery_rate', 0):.1f}%", ft.Colors.PURPLE_700, ft.Icons.PERCENT),
+            ("掌握率(占全部)", f"{self.data.get('mastery_rate', 0):.1f}%", ft.Colors.PURPLE_700, ft.Icons.PERCENT),
         ]
         overview_grid = ft.GridView(
             controls=[self._build_overview_item(*item) for item in overview_items],
@@ -556,6 +562,10 @@ class OverviewPage:
             margin=ft.margin.symmetric(horizontal=20, vertical=8),
             content=ft.Column([
                 overview_grid,
+                ft.Container(content=ft.Text(
+                    "掌握率 = (已精通+已掌握) ÷ 全部词；已学词 = 已有判定记录的词",
+                    size=9, color=ft.Colors.GREY_500, text_align=ft.TextAlign.CENTER),
+                    padding=ft.padding.only(top=2)),
                 ft.Container(content=ft.Row([
                     ft.Icon(ft.Icons.SCHEDULE, size=11, color=ft.Colors.GREY_500),
                     ft.Text(f"最近学习: {last_answer}", size=10, color=ft.Colors.GREY_500),

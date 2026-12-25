@@ -17,6 +17,22 @@ _SCORE_CACHE = {}
 _DETAIL_CACHE = {}
 _CACHE_TTL = 300
 
+# 数据版本号：同步写入 / 本地重算档位后 +1。
+# 页面缓存（含各页自己的 5 分钟缓存）都带上版本号，版本一变立即失效，
+# 这样“刚同步完就打开页面”看到的一定是新数据，不用干等 5 分钟。
+_DATA_VERSION = {"n": 0}
+
+
+def data_version():
+    """当前本地数据版本号"""
+    return _DATA_VERSION["n"]
+
+
+def bump_data_version():
+    """数据落盘后调用：版本号 +1 并清空档位缓存"""
+    _DATA_VERSION["n"] += 1
+    clear_score_cache()
+
 # 学生端中文档位 -> APP 内部 key（五档，与学生端一一对应）
 _STATUS_MAP = {
     '已精通': 'expert',
@@ -110,7 +126,7 @@ def load_user_tiers(db, user_id):
         from tier_engine import TIER_ENGINE_VERSION as _eng
     except Exception:
         _eng = "0"
-    ckey = (user_id, _eng)
+    ckey = (user_id, _eng, data_version())
     cached = _SCORE_CACHE.get(ckey)
     if cached and now - cached[0] < _CACHE_TTL:
         return cached[1]

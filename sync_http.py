@@ -42,6 +42,14 @@ SYNC_COLUMN_SUBSET = {
     ),
 }
 
+# 敏感列：不参与同步，本地库（含打包进 APK 的 assets 模板）永远拿不到密码哈希。
+# APP 里没有任何页面读本地 users.password / out_password：登录走 auth.py 直连云端，
+# 改密走 my.py 直连云端，后台重置走 pages/admin/users.py 直连云端。
+# 用“排除”而不是“白名单”，云端以后加字段不会漏同步。
+SYNC_COLUMN_EXCLUDE = {
+    "users": ("password", "out_password"),
+}
+
 # 全量同步表（数据量小，覆盖式）
 # user_stats / user_study_days 很小（514 行约 4KB），每次覆盖最省事
 FULL_TABLES = ["users", "grades", "volumes", "units", "user_stats", "user_study_days"]
@@ -71,6 +79,36 @@ INCR_TABLES = {
 INCR_FULL_REFRESH_DAYS = {"user_words": 7}
 
 ALL_TABLES = FULL_TABLES + DIAG_TABLES + list(INCR_TABLES.keys())
+
+# ── 同步分两段：小表先到（登录秒开），大表按月分片后台补 ──────────────
+# 大表：单次拉全量会到几十 MB / 十几万行，安卓进程内存和 60 秒请求超时都扛不住。
+# 这里按时间列切成小片（每片默认 3 个月），每片单独一次请求、单独提交、单独落断点。
+HEAVY_CHUNK_COL = {
+    "words_answer_records": "answer_time",
+    "user_chinese_culture_answer_history": "answer_time",
+    "user_chinese_culture_questions_history": "date",
+    "user_chinese_culture_answer_summary": "last_answer_time",
+    "chinese_sentences_history": "answer_time",
+    "user_word_daily": "day",
+}
+CHUNK_MONTHS = 3          # 每片几个月
+# 小表：登录时先同步这些，用户立刻能看到掌握度/单词/统计
+FAST_TABLES = [t for t in ALL_TABLES if t not in HEAVY_CHUNK_COL]
+
+# 同步进度（页面可读，用来显示“正在同步 3/13”）
+SYNC_PROGRESS = {
+    "running": False, "phase": "", "table": "", "done": 0, "total": 0,
+    "rows": 0, "message": "", "finished": False,
+}
+
+
+def sync_progress():
+    """给 UI 读的进度快照"""
+    return dict(SYNC_PROGRESS)
+
+
+def _progress(**kw):
+    SYNC_PROGRESS.update(kw)
 
 # 本地需要建的索引（加速统计页查询）
 LOCAL_INDEXES = [
@@ -174,9 +212,13 @@ def _load_schema_cache():
 
 
 # ---------- 公共小工具 ----------
-def _select_sql(table, where="", order=""):
-    """拼表查询：大表只取 APP 用到的列，其余表 SELECT *"""
+def _select_sql(table, where="", order="", schema=None):
+    """拼表查询：大表只取 APP 用到的列，敏感列（密码哈希）一律不取，其余表 SELECT *"""
     cols = SYNC_COLUMN_SUBSET.get(table)
+    if not cols:
+        excluded = SYNC_COLUMN_EXCLUDE.get(table)
+        if excluded and schema:
+            cols = [s[0] for s in schema if s[0] not in excluded]
     base = f'SELECT * FROM "{table}"' if not cols else (
         "SELECT " + ",".join(f'"{c}"' for c in cols) + f' FROM "{table}"'
     )
@@ -467,16 +509,40 @@ def _ensure_local_indexes(conn):
 
 
 # ---------- UPSERT ----------
+def _scrub_excluded_columns(conn, table):
+    """敏感列保险丝：即使某次同步把密码哈希带了下来，也立刻擦成空串（不写 NULL，
+    本地 users.password 列历史上是 NOT NULL，写 NULL 会让整张表写入失败）"""
+    excluded = SYNC_COLUMN_EXCLUDE.get(table)
+    if not excluded:
+        return
+    try:
+        exists = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()}
+        cols = [c for c in excluded if c in exists]
+        if not cols:
+            return
+        sets = ", ".join(f'"{c}" = \'\'' for c in cols)
+        where = " OR ".join(f'("{c}" IS NOT NULL AND "{c}" <> \'\')' for c in cols)
+        conn.execute(f'UPDATE "{table}" SET {sets} WHERE {where}')
+        conn.commit()
+    except Exception as e:
+        print(f"[sync] {table}: 清空敏感列失败: {e}")
+
+
 def _upsert_rows(conn, table, rows, schema):
     if not rows or not schema:
         return 0
     col_names = [s[0] for s in schema]
+    excluded = set(SYNC_COLUMN_EXCLUDE.get(table, ()))
     placeholders = ",".join(["?"] * len(col_names))
     col_str = ",".join([f'"{c}"' for c in col_names])
     sql = f'INSERT OR REPLACE INTO "{table}" ({col_str}) VALUES ({placeholders})'
-    batch = [[row.get(c) for c in col_names] for row in rows]
+    batch = [
+        [('' if c in excluded else row.get(c)) for c in col_names]
+        for row in rows
+    ]
     conn.executemany(sql, batch)
     conn.commit()
+    _scrub_excluded_columns(conn, table)
     return len(rows)
 
 
@@ -552,6 +618,136 @@ def get_user_sync_enabled(user_id):
         return bool(row[0]) if row[0] is not None else True
     except Exception:
         return True
+
+
+# ---------- 大表分片同步 ----------
+_DATE_ONLY_COLS = ("day", "date")
+
+
+def _month_floor(dt):
+    return dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _parse_any(value):
+    """日期串或时间串都能解析（day/date 列只有日期）"""
+    dt = _parse_ts(value)
+    if dt:
+        return dt
+    try:
+        return datetime.datetime.strptime(str(value)[:10], "%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def _add_months(dt, n):
+    y, m = dt.year, dt.month - 1 + n
+    y += m // 12
+    m = m % 12 + 1
+    return dt.replace(year=y, month=m, day=1)
+
+
+def _ts_fmt(col):
+    """日期列（day/date）只写日期，带时间列写完整时间——字符串比较才不会漏掉当月 1 号"""
+    return "%Y-%m-%d" if col in _DATE_ONLY_COLS else "%Y-%m-%d %H:%M:%S"
+
+
+def _write_raw(conn, table, cols, rows):
+    """直接写 (cols, 值列表)：不构造 dict，几十万行时省一大截内存"""
+    if not rows or not cols:
+        return 0
+    col_str = ",".join(f'"{c}"' for c in cols)
+    ph = ",".join(["?"] * len(cols))
+    conn.executemany(f'INSERT OR REPLACE INTO "{table}" ({col_str}) VALUES ({ph})', rows)
+    return len(rows)
+
+
+def _heavy_sync_table(turso, conn, table, schema, state):
+    """按月分片拉一张大表，每片写完就落断点。返回 (写入行数, 是否已补齐)。
+
+    首次补齐：从云端最早一条记录所在月开始，每 CHUNK_MONTHS 个月一片，
+              写到当前月；state.heavy[表]["done_upto"] 记录已补到的月末。
+    补齐之后：只拉时间列 > 上次水位的新行（很小），不再扫历史。
+    中途被杀/断网：下次从 done_upto 接着补，不重头来。
+    """
+    col = HEAVY_CHUNK_COL[table]
+    fmt = _ts_fmt(col)
+    hw = state.setdefault("heavy", {}).setdefault(table, {})
+    now = datetime.datetime.now()
+    nxt_month = _add_months(_month_floor(now), 1)
+    written = 0
+
+    def _pull(where, args, order_col=None):
+        sql = _select_sql(table, where, f'ORDER BY "{order_col or col}"')
+        try:
+            cols, rows = turso.fetch_rows_raw(sql, args)
+        except Exception as e:
+            print(f"[sync] {table}: 分片拉取失败 {args} -> {e}")
+            return 0, False
+        if not rows:
+            return 0, True
+        try:
+            n = _write_raw(conn, table, cols, rows)
+        except Exception as e:
+            print(f"[sync] {table}: 分片写入失败，尝试刷新表结构后重试: {e}")
+            try:
+                fresh = _refresh_table_schema(turso, conn, table, state_schemas)
+                if not fresh:
+                    return 0, False
+                conn.rollback()
+                cols, rows = turso.fetch_rows_raw(sql, args)
+                n = _write_raw(conn, table, cols, rows)
+            except Exception as e2:
+                print(f"[sync] {table}: 重试仍失败: {e2}")
+                conn.rollback()
+                return 0, False
+        conn.commit()
+        return n, True
+
+    state_schemas = {table: schema}
+
+    # 补齐模式
+    if not hw.get("done_upto"):
+        if not hw.get("start"):
+            try:
+                rng = turso.fetch_one(f'SELECT MIN("{col}") AS mn FROM "{table}"') or {}
+            except Exception as e:
+                print(f"[sync] {table}: 取最早时间失败 {e}")
+                rng = {}
+            mn = str(rng.get("mn") or "")
+            start = _parse_any(mn) or now
+            hw["start"] = _month_floor(start).strftime(fmt)
+            _save_state(state)
+        cursor = _parse_any(hw["start"])
+        cursor = _month_floor(cursor) if cursor else _month_floor(now)
+        while cursor < nxt_month:
+            end = min(_add_months(cursor, CHUNK_MONTHS), nxt_month)
+            n, ok = _pull(f'WHERE "{col}" >= ? AND "{col}" < ?',
+                          [cursor.strftime(fmt), end.strftime(fmt)])
+            if not ok:
+                return written, False        # 保留已完成的分片，下次从断点续
+            written += n
+            _progress(table=table, rows=SYNC_PROGRESS.get("rows", 0) + n,
+                      message=f"{table} 补齐到 {end.strftime(fmt)}，+{n} 行")
+            hw["done_upto"] = end.strftime(fmt)
+            _save_state(state)               # 断点：每片都落盘
+            cursor = end
+        hw["ts"] = now.strftime(fmt)
+        _save_state(state)
+        return written, True
+
+    # 增量模式：带 2 天重叠（重拉不会产生重复行，靠主键/唯一索引覆盖）
+    since = _parse_any(hw.get("ts")) or _parse_any(hw.get("done_upto")) or now
+    overlap = (since - datetime.timedelta(days=2)).strftime(fmt)
+    n, ok = _pull(f'WHERE "{col}" >= ?', [overlap])
+    if not ok:
+        return written, False
+    written += n
+    if n:
+        _progress(table=table, rows=SYNC_PROGRESS.get("rows", 0) + n,
+                  message=f"{table} 增量 +{n} 行")
+    hw["ts"] = now.strftime(fmt)
+    _save_state(state)
+    return written, hw.get("done_upto") is not None
 
 
 # ---------- 作答表对账 ----------
@@ -716,26 +912,31 @@ def recompute_local_tiers(conn, now=None, user_id=None):
     cost = _t.time() - t0
     # 刚算完就清 5 分钟缓存，否则同步后进页面还会看到上一轮的旧档位
     try:
-        from pages.word_scoring import clear_score_cache
+        from pages.word_scoring import clear_score_cache, bump_data_version
         for uid in uids:
             clear_score_cache(uid)
+        bump_data_version()
     except Exception:
         pass
     print(f"[tier] 本地重算完成：{total} 词，{cost:.2f}s，引擎 {_te.TIER_ENGINE_VERSION}")
     return total, cost
 
 
-def sync_to_local(timeout=120, force_refresh_schema=False):
+def sync_to_local(timeout=120, force_refresh_schema=False, phases=("fast", "heavy")):
+    """同步云端数据到本地SQLite。
+
+    分两段跑，手机端不必等全量：
+      fast  —— 小表（users/grades/volumes/units/questions/words/user_words/统计），
+               1 次批量请求，几秒完成。登录先跑这段，进首页就有档位和单词，
+               跑完立刻落 last_sync，下次登录直接走增量。
+      heavy —— 大表（作答 / 中文历史 / 每日统计），按月分片、每片单独提交并落断点，
+               手机上断网或进程被杀，下次登录从断点续，不会每次从头再来。
+
+    phases=("fast",) 只跑小表；("heavy",) 只补大表；默认两段都跑（桌面端行为不变）。
     """
-    同步云端数据到本地SQLite（批量请求版）
-    - 批量拉取全部同步表（表结构额外 1 次请求，命中缓存时省掉）
-    - 表结构缓存 + 字段变化自动刷新，避免云端加列后被静默丢弃
-    - 小表覆盖式（DELETE+INSERT）；大表按时间戳增量；user_words 按 tier_eval_upto 增量
-    - 诊断派生表（user_word_totals / user_daily_activity）7 天拉一次
-    - 自动建本地索引
-    - 查询失败的表跳过写入，保留旧数据
-    """
-    print("[sync] === 开始同步 ===")
+    print("[sync] === 开始同步 === phases=%s" % ",".join(phases))
+    _progress(running=True, finished=False, phase="", table="",
+              done=0, total=0, rows=0, message="准备同步")
     with _lock:
         conn = None
         try:
@@ -779,68 +980,55 @@ def sync_to_local(timeout=120, force_refresh_schema=False):
                 if mode == "full":
                     full_pulled.add(table)
 
-            for table in FULL_TABLES:
+            # 只把小表放进这一批；大表走后面的按月分片（见 _heavy_sync_table）
+            for table in FAST_TABLES:
                 if table not in schemas:
                     # 云端没有这张表（不同版本的库）：不能把 SELECT 发进批量，
                     # 否则整批请求可能一起失败
                     continue
-                add_stmt(table, _select_sql(table), [], "full")
-
-            # 诊断派生表：7 天才拉一次（页面不读，纯诊断）
-            if diag_due:
-                for table in DIAG_TABLES:
-                    if table in schemas:
-                        add_stmt(table, _select_sql(table), [], "full")
-                        print(f"[sync] {table}: 到期刷新（诊断表，{DIAG_REFRESH_DAYS}天一次）")
-
-            for table, ts_field in INCR_TABLES.items():
-                if table not in schemas:
+                if table in DIAG_TABLES and not diag_due:
                     continue
-                # 本地主键重建过 / 首次同步 / user_words 到期校准：整表拉
-                if table in rebuild_tables or first_sync or (table == "user_words" and uw_full_due):
-                    add_stmt(table, _select_sql(table), [], "full")
+                ts_field = INCR_TABLES.get(table)
+                # 本地主键重建过 / 首次同步 / user_words 到期校准 / 覆盖式小表：整表拉
+                if ts_field is None or table in rebuild_tables or first_sync or \
+                        (table == "user_words" and uw_full_due):
+                    add_stmt(table, _select_sql(table, schema=schemas.get(table)), [], "full")
                     continue
                 schema = schemas.get(table, [])
                 col_names = [s[0] for s in schema]
-                if table == "user_word_daily" and "day" in col_names:
-                    # 这条查询只按 day 过滤，依赖云端单列索引 idx_uwd_day(day)；
-                    # 没有它云端会全表扫描整张日表（实测 7.7 万行），同步白白多读流量。
-                    # 以桌面端 ensure_tier_schema 的 DDL 为准，App 端不需要也不能建云端索引。
-                    # 按天增量：从上一次同步日前一天开始重拉，覆盖当天晚到/补写的行
-                    try:
-                        last_day = datetime.datetime.strptime(last_sync[:10], "%Y-%m-%d").date()
-                        start_day = (last_day - datetime.timedelta(days=1)).isoformat()
-                    except Exception:
-                        start_day = last_sync[:10]
-                    add_stmt(table, _select_sql(table, 'WHERE "day" >= ?', 'ORDER BY "day"'),
-                             [start_day], "incr")
-                elif table == "user_words" and ts_field in col_names:
+                if table == "user_words" and ts_field in col_names:
                     # 正常同步：只拉最近 2 天内被判定过的词（含 2 天重叠，防时钟偏差漏行）
                     try:
                         since_dt = datetime.datetime.strptime(last_sync[:19], "%Y-%m-%d %H:%M:%S")
                     except Exception:
                         since_dt = now_dt
                     start_ts = (since_dt - datetime.timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
-                    add_stmt(table, _select_sql(table, f'WHERE "{ts_field}" > ?', f'ORDER BY "{ts_field}"'),
+                    # IS NULL 也要拉：云端从没判定过的行水位列是空的，
+                    # 只比大小永远拉不到，只能等 7 天一次全表校准（user3 就卡在这）
+                    add_stmt(table, _select_sql(table, f'WHERE "{ts_field}" IS NULL OR "{ts_field}" > ?',
+                                                f'ORDER BY "{ts_field}"', schema=schema),
                              [start_ts], "incr")
                 elif ts_field in col_names:
-                    add_stmt(table, _select_sql(table, f'WHERE "{ts_field}" > ?', f'ORDER BY "{ts_field}"'),
+                    add_stmt(table, _select_sql(table, f'WHERE "{ts_field}" IS NULL OR "{ts_field}" > ?',
+                                                f'ORDER BY "{ts_field}"', schema=schema),
                              [last_sync], "incr")
                 else:
-                    add_stmt(table, _select_sql(table), [], "full")
+                    add_stmt(table, _select_sql(table, schema=schema), [], "full")
 
-            # 4. 单次批量请求
-            print(f"[sync] 批量请求 {len(statements)} 张表...")
-            all_rows = turso.fetch_many(statements)
+            # 4. 单次批量请求（小表；大表不走这里）
+            all_rows = []
+            if statements:
+                print(f"[sync] 批量请求 {len(statements)} 张小表...")
+                _progress(phase="fast", total=len(statements), done=0, message="同步小表")
+                all_rows = turso.fetch_many(statements)
 
-            # 4.1 批量里个别表可能因单次响应过大失败（如 user_word_daily 全量 7 万行），
-            #     单表重试/按年分片，避免整张表被跳过导致本地长期缺数据
-            for i, rows in enumerate(all_rows):
-                if rows is None and i < len(statements):
-                    sql, args = statements[i]
-                    tbl = table_order[i][0]
-                    print(f"[sync] {tbl}: 批量失败，单表重试...")
-                    all_rows[i] = _fetch_table_retry(turso, tbl, sql, args)
+                # 4.1 个别表可能因单次响应失败：单表重试，避免整张表被跳过
+                for i, rows in enumerate(all_rows):
+                    if rows is None and i < len(statements):
+                        sql, args = statements[i]
+                        tbl = table_order[i][0]
+                        print(f"[sync] {tbl}: 批量失败，单表重试...")
+                        all_rows[i] = _fetch_table_retry(turso, tbl, sql, args)
 
             # 5. 串行写入（查询失败的表跳过，保留旧数据）
             total = 0
@@ -870,13 +1058,48 @@ def sync_to_local(timeout=120, force_refresh_schema=False):
             _ensure_local_indexes(conn)
             _save_schema_cache(schemas)
 
+            # 6.0 小表落地：立刻把水位写盘。
+            #     以前只有“全部表都成功”才写 last_sync，手机上次全量必失败，
+            #     于是每次登录都被判成首次全量 → 每次都 10 分钟且永远填不满。
+            if "fast" in phases:
+                state["last_sync"] = now_str
+                if diag_due and all(t in ok_tables for t in DIAG_TABLES if t in schemas):
+                    state["diag_sync_at"] = now_str
+                if "user_words" in full_pulled and "user_words" in ok_tables:
+                    state["user_words_full_at"] = now_str
+                _save_state(state)
+                _progress(done=len(statements), total=len(statements), message="小表已同步")
+
+            # 6.0.1 大表：按月分片 + 每片落断点，手机被杀/断网下次接着补
+            if "heavy" in phases:
+                heavy_tables = [t for t in HEAVY_CHUNK_COL if t in schemas]
+                _progress(phase="heavy", total=len(heavy_tables), done=0)
+                for i, table in enumerate(heavy_tables):
+                    _progress(table=table, done=i,
+                              message=f"同步大表 {table} ({i + 1}/{len(heavy_tables)})")
+                    print(f"[sync] 大表分片开始: {table}")
+                    n, complete = _heavy_sync_table(turso, conn, table, schemas[table], state)
+                    total += n
+                    if table == "words_answer_records":
+                        ans_added += n
+                    if complete:
+                        ok_tables.add(table)
+                    print(f"[sync] {table}: {n} 行{'（已补齐）' if complete else '（未补完，下次续）'}")
+                _progress(done=len(heavy_tables))
+
+            # 作答表是否完整可用（补齐过至少一次，且本轮成功）
+            answers_done = ("words_answer_records" in ok_tables
+                            and bool(state.get("heavy", {})
+                                     .get("words_answer_records", {}).get("done_upto")))
+
             # 6.1 作答表对账：云端删过的记录本地不会自动消失，按天补删
-            try:
-                _reconcile_answer_records(
-                    conn, turso, schemas.get("words_answer_records"),
-                    max_days=20)
-            except Exception as e:
-                print(f"[sync] 作答对账跳过: {e}")
+            if answers_done:
+                try:
+                    _reconcile_answer_records(
+                        conn, turso, schemas.get("words_answer_records"),
+                        max_days=20)
+                except Exception as e:
+                    print(f"[sync] 作答对账跳过: {e}")
 
             # 6.2 本地重算五档：桌面端不开时，云端就是旧快照，
             #     这里用刚同步下来的作答在手机上自己算一遍（同一份 tier_engine）
@@ -894,8 +1117,8 @@ def sync_to_local(timeout=120, force_refresh_schema=False):
             fresh_enough = (ans_added > 0
                             or state.get("tier_calc_day") != today
                             or state.get("tier_calc_ver") != cur_ver)
-            if "words_answer_records" not in ok_tables:
-                print("[sync] 作答表本轮未更新，跳过本地重算（保留云端同步来的档位）")
+            if not answers_done:
+                print("[sync] 作答表本轮未补齐，跳过本地重算（保留云端同步来的档位）")
             elif not fresh_enough:
                 print(f"[sync] 今天({today})已重算过且无新作答，跳过本地重算")
             else:
@@ -914,12 +1137,60 @@ def sync_to_local(timeout=120, force_refresh_schema=False):
 
             state["last_sync"] = now_str
             _save_state(state)
+            # 本轮确实写进了新数据 → 数据版本 +1，页面的 5 分钟缓存立即失效
+            if total > 0:
+                try:
+                    from pages.word_scoring import bump_data_version
+                    bump_data_version()
+                except Exception:
+                    pass
+            _progress(running=False, finished=True, table="",
+                      message=f"同步完成，共写入 {total} 行")
             return True, f"同步完成，共写入 {total} 行"
         except Exception as e:
+            _progress(running=False, finished=True, message=f"同步失败: {e}")
             return False, f"同步失败: {e}"
         finally:
             if conn is not None:
                 conn.close()
+
+
+def sync_fast(timeout=40):
+    """只同步小表：登录时先跑这一段，几秒完成，进首页就有单词/档位/统计。"""
+    return sync_to_local(timeout=timeout, phases=("fast",))
+
+
+# 大表同步只允许跑一份：登录后台线程 + 手动同步按钮 + 连点都可能重复触发，
+# 实测并发不会写坏数据（主键幂等），但会白白重复拉几十万行、抢同一条 SQLite 写锁。
+_HEAVY_LOCK = threading.Lock()
+
+
+def sync_heavy(timeout=600):
+    """只补大表：登录后台跑，按月分片、断点续传，手机被杀下次接着补。"""
+    if not _HEAVY_LOCK.acquire(blocking=False):
+        print("[sync] 已有大表同步在进行，跳过本次重复触发")
+        return False, "已有同步在进行"
+    try:
+        return sync_to_local(timeout=timeout, phases=("heavy",))
+    finally:
+        _HEAVY_LOCK.release()
+
+
+def local_cache_ready(user_id=None):
+    """本地是否已经有可展示的档位数据（用来判断要不要提示“数据同步中”）"""
+    try:
+        conn = sqlite3.connect(_local_db_path())
+        try:
+            if user_id is None:
+                n = conn.execute("SELECT COUNT(*) FROM user_words").fetchone()[0]
+            else:
+                n = conn.execute("SELECT COUNT(*) FROM user_words WHERE user_id=?",
+                                 [user_id]).fetchone()[0]
+            return int(n) > 0
+        finally:
+            conn.close()
+    except Exception:
+        return False
 
 
 def force_full_sync(timeout=120):
@@ -931,7 +1202,7 @@ def force_full_sync(timeout=120):
             conn = sqlite3.connect(_local_db_path())
             schemas = _get_all_schemas(turso, force_refresh=True)
 
-            statements = [(_select_sql(t), []) for t in ALL_TABLES if t in schemas]
+            statements = [(_select_sql(t, schema=schemas.get(t)), []) for t in ALL_TABLES if t in schemas]
             fetch_tables = [t for t in ALL_TABLES if t in schemas]
             all_rows = turso.fetch_many(statements)
             # 个别大表单次响应失败时单表重试/按年分片
@@ -975,6 +1246,12 @@ def force_full_sync(timeout=120):
             state["diag_sync_at"] = now_str
             state["user_words_full_at"] = now_str
             _save_state(state)
+            if total > 0:
+                try:
+                    from pages.word_scoring import bump_data_version
+                    bump_data_version()
+                except Exception:
+                    pass
             return True, f"全量同步完成，共写入 {total} 行（1次请求）"
         except Exception as e:
             return False, f"全量同步失败: {e}"
