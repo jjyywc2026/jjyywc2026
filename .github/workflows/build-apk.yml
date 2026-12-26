@@ -7,8 +7,8 @@ on:
 
 env:
   APP_NAME: "单词学习"
-  VERSION: "1.6.2"
-  BUILD_NUMBER: "31"
+  VERSION: "1.6.3"
+  BUILD_NUMBER: "32"
 
 jobs:
   build-apk:
@@ -71,7 +71,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wordlearning-apk-v1.6.2
+          name: wordlearning-apk-v1.6.3
           path: |
             build/apk/**/*.apk
             build/**/*.apk

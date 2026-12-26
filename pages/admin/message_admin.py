@@ -22,6 +22,11 @@ class MessageAdminTab(AdminBaseTab):
         self._title_tf = None
         self._content_tf = None
         self._list_view = None
+        # 可折叠表单（头部常显、主体默认收起）
+        self._form_card = None
+        self._form_body = None
+        self._form_toggle_icon = None
+        self._form_toggle_text = None
         self._users = []
         # [(machine_id, hostname, status, current_user_id, current_username)]
         self._machines = []
@@ -97,26 +102,43 @@ class MessageAdminTab(AdminBaseTab):
                 padding=ft.padding.symmetric(horizontal=20, vertical=10),
             ),
         )
+        # 可折叠的表单主体：默认收起，把高度留给下面的发送记录
+        self._form_body = ft.Column([
+            self._user_dd,
+            machine_row,
+            self._machine_hint,
+            self._type_dd,
+            self._title_tf,
+            self._content_tf,
+            ft.Row([send_btn], alignment=ft.MainAxisAlignment.END),
+        ], spacing=8, tight=True, visible=False)
+        self._form_toggle_icon = ft.Icon(ft.Icons.EXPAND_MORE, size=20,
+                                         color=ft.Colors.BLUE_700)
+        self._form_toggle_text = ft.Text("展开", size=11, color=ft.Colors.BLUE_700)
+        self._form_head = ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.CAMPAIGN, size=20, color=ft.Colors.BLUE_600),
+                ft.Text("发送公告消息", size=15, weight=ft.FontWeight.W_700,
+                        color=ft.Colors.BLUE_800, expand=True),
+                self._form_toggle_text,
+                self._form_toggle_icon,
+            ], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            on_click=self._toggle_form,
+            ink=True,
+            border_radius=6,
+            padding=ft.padding.symmetric(horizontal=2, vertical=2),
+        )
         # 发送表单卡片
         form_card = ft.Container(
             content=ft.Column([
-                ft.Row([
-                    ft.Icon(ft.Icons.CAMPAIGN, size=20, color=ft.Colors.BLUE_600),
-                    ft.Text("发送公告消息", size=15, weight=ft.FontWeight.W_700,
-                            color=ft.Colors.BLUE_800),
-                ], spacing=6),
-                self._user_dd,
-                machine_row,
-                self._machine_hint,
-                self._type_dd,
-                self._title_tf,
-                self._content_tf,
-                ft.Row([send_btn], alignment=ft.MainAxisAlignment.END),
+                self._form_head,
+                self._form_body,
             ], spacing=8, tight=True),
             bgcolor=ft.Colors.BLUE_50,
             border_radius=10,
             padding=ft.padding.all(12),
         )
+        self._form_card = form_card
         # 历史列表
         self._list_view = ft.ListView(spacing=2, expand=True)
         return ft.Column([
@@ -129,6 +151,25 @@ class MessageAdminTab(AdminBaseTab):
 
     async def load_data(self):
         await self._reload()
+
+    def _toggle_form(self, e=None):
+        """点标题栏展开/收起发送表单（状态只影响本页，不进库）"""
+        if self._form_body is None:
+            return
+        vis = not bool(self._form_body.visible)
+        self._form_body.visible = vis
+        if self._form_toggle_icon is not None:
+            self._form_toggle_icon.name = (ft.Icons.EXPAND_LESS if vis
+                                           else ft.Icons.EXPAND_MORE)
+        if self._form_toggle_text is not None:
+            self._form_toggle_text.value = "收起" if vis else "展开"
+        try:
+            self._form_card.update()
+        except Exception:
+            try:
+                self.page.update()
+            except Exception:
+                pass
 
     @staticmethod
     def _fmt_time(raw):
