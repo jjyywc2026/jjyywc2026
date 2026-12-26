@@ -39,6 +39,8 @@ SYNC_COLUMN_SUBSET = {
     "words_answer_records": (
         "record_id", "user_id", "word_id", "answer_time",
         "is_correct", "duration", "used_clue",
+        # v1.6.2：答题模式（easy/normal/jhms/hard/hell），按模式统计与核查用
+        "answer_mode",
     ),
 }
 

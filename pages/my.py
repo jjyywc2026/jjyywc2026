@@ -342,8 +342,17 @@ class MyPage:
     # ============================================================
     def _open_notifications(self):
         nc = NotificationCenter(self.page, self.user_data)
+        # 列表高度按屏幕算，且必须是固定像素：AlertDialog 里靠 expand 撑高在手机上会失效（列表划不动）
+        try:
+            pw = float(getattr(self.page, 'width', None) or 400)
+            ph = float(getattr(self.page, 'height', None) or 720)
+        except (TypeError, ValueError):
+            pw, ph = 400.0, 720.0
+        dlg_w = max(300.0, min(420.0, pw - 32.0))
+        list_h = max(220.0, min(520.0, ph - 280.0))
         dlg = ft.AlertDialog(
-            content=ft.Container(content=nc.build(), width=380, height=520),
+            content=ft.Container(content=nc.build(list_height=list_h), width=dlg_w),
+            inset_padding=ft.padding.symmetric(horizontal=16, vertical=20),
             actions_padding=8,
             on_dismiss=lambda e: self._refresh_notif_badge(),
         )

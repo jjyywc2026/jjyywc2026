@@ -3,7 +3,8 @@ import flet as ft
 import time
 import asyncio
 from colorsys import hsv_to_rgb
-from pages.word_scoring import load_user_tiers, is_mastered, data_version
+from pages.word_scoring import (load_user_tiers, is_mastered, data_version,
+                                display_percent, load_word_evidence, load_word_detail)
 
 
 # ========== 配色 ==========
@@ -337,17 +338,24 @@ class BarChartPage:
             if not scores:
                 # 档位表可能还没同步完；不缓存空结果，下一次查询能立刻读到
                 return grouped
+            # 陌生词卡片不显示百分比，只显示“总作答 / 独立答对”，用一次批量查询取证据
+            unk_ids = [int(r['word_id']) for r in rows
+                       if int(r['word_id']) in scores
+                       and scores.get(int(r['word_id']), (0.0, 'unmastered'))[1] == 'unmastered']
+            evidence = load_word_evidence(self.db, uid, unk_ids) if unk_ids else {}
             for r in rows:
                 wid = int(r['word_id'])
                 if wid not in scores:
                     # 没有 user_words 记录 = 未学，不属于五档，不能计入陌生词
-                    grouped['unlearned'].append((r['word'] or '', r['meaning'] or '', 0.0))
+                    grouped['unlearned'].append((r['word'] or '', r['meaning'] or '', 0.0, None, wid))
                     continue
                 score, status = scores.get(wid, (0.0, 'unmastered'))
                 grouped[status].append((
                     r['word'] or '',
                     r['meaning'] or '',
                     score,
+                    evidence.get(wid) if status == 'unmastered' else None,
+                    wid,
                 ))
         except Exception as e:
             print(f"[barchart] 单词数据加载失败: {e}")
@@ -648,11 +656,55 @@ class BarChartPage:
             cat_color = next((c for k, _, c in CATEGORIES if k == cat_key), _C.PRIMARY)
         words = all_words.get(cat_key, [])
 
+        rule_hint = None
+        if cat_key == 'unmastered':
+            rule_hint = ft.Container(
+                content=ft.Text(
+                    "陌生词 = 总作答不足 20 次，或独立（未用透视卡）答对不足 5 次",
+                    size=10, color=_C.TEXT_SEC, text_align=ft.TextAlign.CENTER),
+                padding=ft.padding.symmetric(horizontal=10, vertical=5),
+            )
+
         if not words:
             body = self._empty(f"暂无{cat_label}单词")
         else:
             word_rows = []
-            for idx, (word, meaning, score) in enumerate(words):
+            for idx, item in enumerate(words):
+                word, meaning, score = item[0], item[1], item[2]
+                ev = item[3] if len(item) > 3 else None
+                w_id = item[4] if len(item) > 4 else None
+                if cat_key == 'unmastered':
+                    # 陌生词：只给答题证据（总作答 / 独立答对），不给百分比，避免“高分却是生词”
+                    n_ans, n_clean = ev if ev else (0, 0)
+                    right = ft.Column([
+                        ft.Text(f"作答 {n_ans} 次", size=11, color=_C.TEXT_SEC,
+                                text_align=ft.TextAlign.RIGHT, width=96),
+                        ft.Row([
+                            ft.Text("独立答对", size=10, color=_C.TEXT_SEC),
+                            ft.Text(f"{n_clean} 次", size=11, color=cat_color,
+                                    weight=ft.FontWeight.BOLD),
+                        ], tight=True, spacing=3,
+                            alignment=ft.MainAxisAlignment.END, width=96),
+                    ], tight=True, spacing=2,
+                        horizontal_alignment=ft.CrossAxisAlignment.END)
+                else:
+                    if cat_key == 'unlearned':
+                        # 未学词不属于五档，没有分数，不能显示 0.0% 让人误读成“学得很差”
+                        right = ft.Text("未学", size=10, color=_C.TEXT_SEC, width=90,
+                                        text_align=ft.TextAlign.RIGHT)
+                    else:
+                        pct = display_percent(score, cat_key) or 0.0
+                        right = ft.Column([
+                            ft.Container(
+                                content=ft.ProgressBar(value=pct / 100.0, color=cat_color,
+                                                       bgcolor=_C.TRACK),
+                                width=90, border_radius=3),
+                            ft.Text(f"{pct:.1f}%", size=10,
+                                    color=cat_color,
+                                    text_align=ft.TextAlign.RIGHT,
+                                    width=90),
+                        ], tight=True, spacing=2,
+                            horizontal_alignment=ft.CrossAxisAlignment.END)
                 word_rows.append(ft.Container(
                     content=ft.Row([
                         ft.Container(width=24,
@@ -664,26 +716,20 @@ class BarChartPage:
                                     weight=ft.FontWeight.W_600),
                             ft.Text(meaning, size=11, color=_C.TEXT_SEC),
                         ], tight=True, spacing=1, expand=True),
-                        ft.Column([
-                            ft.Container(
-                                content=ft.ProgressBar(value=score, color=cat_color,
-                                                       bgcolor=_C.TRACK),
-                                width=90, border_radius=3),
-                            ft.Text(f"{score * 100:.1f}%", size=10,
-                                    color=cat_color,
-                                    text_align=ft.TextAlign.RIGHT,
-                                    width=90),
-                        ], tight=True, spacing=2,
-                            horizontal_alignment=ft.CrossAxisAlignment.END),
+                        right,
+                        ft.Icon(ft.Icons.CHEVRON_RIGHT, size=16, color=_C.TEXT_SEC),
                     ], vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
                     padding=ft.padding.symmetric(vertical=8, horizontal=10),
                     border_radius=8,
                     bgcolor=_C.CARD,
                     margin=ft.margin.only(bottom=4),
                     shadow=ft.BoxShadow(blur_radius=4, color="#0A000000"),
+                    on_click=lambda e, w=word, m=meaning, s=score, c=cat_key, wid=w_id:
+                        self._open_word_detail(w, m, s, c, wid),
                 ))
-            body = ft.ListView(controls=word_rows, padding=ft.padding.all(10),
-                               spacing=0, expand=True)
+            body = ft.ListView(
+                controls=([rule_hint] if rule_hint is not None else []) + word_rows,
+                padding=ft.padding.all(10), spacing=0, expand=True)
 
         # 单元信息头
         header = ft.Container(
@@ -707,6 +753,169 @@ class BarChartPage:
         return ft.Column([
             header, tab_row, body,
         ], spacing=0, expand=True)
+
+    # ================================================================
+    # 单词详情弹窗（点击单词行）
+    # ================================================================
+    @staticmethod
+    def _cat_meta(cat_key):
+        for k, label, color in CATEGORIES:
+            if k == cat_key:
+                return label, color
+        return '未学', _C.CAT_UNLEARNED
+
+    def _open_word_detail(self, word, meaning, score, cat_key, word_id):
+        uid = self._query_uid()
+        if uid is None:
+            self._snack("请先选择用户")
+            return
+        if word_id is None:
+            self._snack("该词暂无详情数据")
+            return
+        d = load_word_detail(self.db, uid, word_id) or {}
+        cat_label, cat_color = self._cat_meta(cat_key)
+
+        # 顶部：单词 + 释义 + 档位徽章
+        head = ft.Row([
+            ft.Column([
+                ft.Text(word, size=20, weight=ft.FontWeight.BOLD, color=_C.TEXT),
+                ft.Text(meaning, size=12, color=_C.TEXT_SEC),
+            ], spacing=2, tight=True, expand=True),
+            ft.Container(
+                content=ft.Text(cat_label, size=11, color=ft.Colors.WHITE,
+                                weight=ft.FontWeight.BOLD),
+                bgcolor=cat_color, border_radius=8,
+                padding=ft.padding.symmetric(horizontal=8, vertical=4),
+            ),
+        ], vertical_alignment=ft.CrossAxisAlignment.START, spacing=8)
+
+        # 掌握度 / 陌生词证据
+        if cat_key == 'unmastered':
+            sub_txt = (f"陌生词：作答 {d.get('n', 0)} 次 · 独立答对 {d.get('clean_right', 0)} 次")
+        elif cat_key == 'unlearned':
+            sub_txt = "尚未学习，暂无档位与分数"
+        else:
+            pct = display_percent(score, cat_key)
+            sub_txt = (f"掌握度 {pct:.1f}%（档内换算）" if pct is not None else "")
+        sub = ft.Text(sub_txt, size=11, color=cat_color, weight=ft.FontWeight.W_600)
+
+        def _card(label, value, color):
+            return ft.Container(
+                content=ft.Column([
+                    ft.Text(label, size=10, color=_C.TEXT_SEC),
+                    ft.Text(str(value), size=17, weight=ft.FontWeight.BOLD, color=color),
+                ], spacing=0, tight=True),
+                padding=ft.padding.symmetric(horizontal=10, vertical=8),
+                border_radius=10, bgcolor=_C.BG, expand=True)
+
+        rate = d.get('clean_rate')
+        rate_txt = f"{rate * 100:.1f}%" if rate is not None else "—"
+        real = d.get('real_rate')
+        real_txt = f"{real * 100:.1f}%" if real is not None else "—"
+        c_rate = d.get('clue_rate')
+        c_rate_txt = f"{c_rate * 100:.1f}%" if c_rate is not None else "—"
+
+        # 实际正确率：无卡答对 ÷ 总答题次数（用卡作答算分母、不算分子）
+        real_bar = ft.Container(
+            content=ft.Row([
+                ft.Column([
+                    ft.Text("实际正确率", size=11, color=_C.TEXT_SEC),
+                    ft.Text(f"无卡答对 {d.get('clean_right', 0)} ÷ 总答题 {d.get('n', 0)}",
+                            size=9, color=_C.TEXT_SEC),
+                ], spacing=0, tight=True, expand=True),
+                ft.Text(real_txt, size=22, weight=ft.FontWeight.BOLD, color=cat_color),
+            ], vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
+            padding=ft.padding.symmetric(horizontal=10, vertical=8),
+            border_radius=10, bgcolor=_C.BG,
+            border=ft.border.all(1, cat_color))
+
+        grid = ft.Column([
+            ft.Row([
+                _card("总答题次数", d.get('n', 0), _C.PRIMARY),
+                _card("使用透视卡", d.get('clue_n', 0), _C.ACCENT),
+            ], spacing=8),
+            ft.Row([
+                _card("无卡答对", d.get('clean_right', 0), _C.CAT_MASTERED),
+                _card("无卡答错", d.get('clean_wrong', 0), cat_color),
+            ], spacing=8),
+            ft.Row([
+                _card("用卡答对", d.get('clue_right', 0), _C.CAT_MASTERED),
+                _card("用卡答错", d.get('clue_wrong', 0), cat_color),
+            ], spacing=8),
+        ], spacing=8)
+
+        def _kv(k, v):
+            return ft.Row([
+                ft.Text(k, size=11, color=_C.TEXT_SEC),
+                ft.Container(expand=True),
+                ft.Text(str(v), size=12, color=_C.TEXT, weight=ft.FontWeight.W_600),
+            ], tight=True)
+
+        avg = d.get('avg_dur')
+        share = d.get('clue_share')
+        details = [
+            _kv("无卡正确率（仅无卡作答）", rate_txt),
+            _kv("用卡正确率", c_rate_txt),
+            _kv("透视卡使用率", f"{share * 100:.1f}%" if share is not None else "—"),
+            _kv("作答天数", f"{d.get('days', 0)} 天"),
+            _kv("平均用时", f"{avg:.1f} 秒" if avg is not None else "—"),
+            _kv("首次作答", d.get('first_at') or "—"),
+            _kv("最近作答", d.get('last_at') or "—"),
+        ]
+        if d.get('next_check_at'):
+            details.append(_kv("下次复习", str(d['next_check_at'])[:16]))
+        if d.get('pick_count'):
+            details.append(_kv("被抽中次数", d['pick_count']))
+
+        blocks = [head, sub]
+        if d.get('n'):
+            blocks.append(real_bar)
+            blocks.append(grid)
+            if d.get('clue_n'):
+                blocks.append(ft.Text(
+                    "实际正确率 = 无卡答对 ÷ 总答题次数，用卡作答算分母、不算分子，所以不会高于无卡正确率；"
+                    "无卡正确率只看“没用卡”的那几次。用卡作答在掌握分里基本不计分，"
+                    "所以“无卡答错=0”常出现在“不会就点卡”的词上",
+                    size=9, color=_C.TEXT_SEC))
+            blocks.append(ft.Container(height=1, bgcolor=_C.TRACK))
+            blocks.extend(details)
+            modes = d.get('modes') or []
+            if modes:
+                blocks.append(ft.Container(height=1, bgcolor=_C.TRACK))
+                blocks.append(ft.Text("按答题模式", size=10, color=_C.TEXT_SEC))
+                for mname, mcnt in modes:
+                    blocks.append(_kv(mname, f"{mcnt} 次"))
+        else:
+            blocks.append(ft.Container(
+                content=ft.Column([
+                    ft.Icon(ft.Icons.HOURGLASS_EMPTY, size=36, color=_C.TEXT_SEC),
+                    ft.Text("这个词还没有作答记录", size=12, color=_C.TEXT_SEC),
+                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
+                padding=ft.padding.symmetric(vertical=24),
+                alignment=ft.alignment.center))
+
+        try:
+            pw = float(getattr(self.page, 'width', None) or 400)
+            ph = float(getattr(self.page, 'height', None) or 720)
+        except (TypeError, ValueError):
+            pw, ph = 400.0, 720.0
+        dlg_w = max(300.0, min(420.0, pw - 32.0))
+        dlg_h = max(280.0, min(540.0, ph - 240.0))
+
+        dlg = ft.AlertDialog(
+            content=ft.Container(
+                # 用 ListView 承载可滚内容：固定高度 + 自身滚动，
+                # 避免 Column(scroll=AUTO) 嵌在 Dialog 里滚鼠标滚轮时卡死
+                content=ft.ListView(
+                    controls=blocks, expand=True, spacing=8,
+                    padding=ft.padding.all(2),
+                ),
+                width=dlg_w, height=dlg_h,
+            ),
+            actions=[ft.TextButton("关闭", on_click=lambda e: self.page.close(dlg))],
+            actions_padding=ft.padding.symmetric(horizontal=12, vertical=6),
+        )
+        self.page.open(dlg)
 
     def _switch_category(self, cat_key):
         self._selected_cat = cat_key

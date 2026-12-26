@@ -87,6 +87,223 @@ def is_mastered(status):
     return status in ('expert', 'mastered')
 
 
+# ============ 展示口径（只影响界面显示，不改判定与存储） ============
+# 各档位在界面上的百分比区间；None = 该档不显示百分比（陌生词只显示答题证据）
+DISPLAY_BANDS = {
+    'expert':     (90.0, 100.0),   # 已精通 90~100
+    'mastered':   (80.0, 90.0),    # 已掌握 80~90
+    'learning':   (55.0, 80.0),    # 待巩固 55~80
+    'review':     (0.0, 55.0),     # 初始期 0~55
+    'unmastered': None,            # 陌生词：不显示百分比
+}
+
+# 算法分数区间（用于把 score 线性映射进展示区间）
+_SCORE_BANDS = {
+    'expert':   (0.80, 1.00),
+    'mastered': (0.80, 1.00),
+    'learning': (0.55, 0.80),
+    'review':   (0.00, 0.55),
+}
+
+
+def display_percent(score, status):
+    """
+    引擎分数 -> 界面百分比（分段压缩，保证档位与数字不打架）：
+      初始期 0~55 / 待巩固 55~80 / 已掌握 80~90 / 已精通 90~100
+    陌生词返回 None（该档不展示百分比）。
+    """
+    band = DISPLAY_BANDS.get(status)
+    if band is None:
+        return None
+    lo_s, hi_s = _SCORE_BANDS.get(status, (0.0, 1.0))
+    lo_p, hi_p = band
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        s = 0.0
+    s = max(lo_s, min(hi_s, s))
+    if hi_s <= lo_s:
+        return lo_p
+    ratio = (s - lo_s) / (hi_s - lo_s)
+    pct = lo_p + ratio * (hi_p - lo_p)
+    # 防止浮点把 89.99 显示成 90.0 越界
+    pct = max(lo_p, min(hi_p, pct))
+    return pct
+
+
+def _yes(v):
+    return str(v).strip().lower() in ('1', 'true')
+
+
+def _field(r, key, default=None):
+    try:
+        return r[key]
+    except Exception:
+        return default
+
+
+def load_word_evidence(db, user_id, word_ids):
+    """
+    读取指定词的答题证据：返回 {word_id: (总作答次数, 干净裸答对次数)}
+    “干净裸答对” = 答对且未使用透视卡（与 tier_engine 的 naked_hits 同口径）。
+    只查传入的这批 word_id，避免整表扫描。
+    """
+    ids = []
+    for w in (word_ids or []):
+        try:
+            ids.append(int(w))
+        except (TypeError, ValueError):
+            continue
+    if user_id is None or not ids:
+        return {}
+    out = {}
+    try:
+        for i in range(0, len(ids), 200):
+            chunk = ids[i:i + 200]
+            marks = ",".join(["?"] * len(chunk))
+            rows = db.fetch_all(
+                "SELECT word_id, is_correct, used_clue FROM words_answer_records "
+                f"WHERE user_id = ? AND word_id IN ({marks})",
+                [user_id] + chunk
+            )
+            for r in rows:
+                wid = _to_int(_field(r, 'word_id'))
+                if wid is None:
+                    continue
+                n, clean = out.get(wid, (0, 0))
+                n += 1
+                if _yes(_field(r, 'is_correct')) and not _yes(_field(r, 'used_clue')):
+                    clean += 1
+                out[wid] = (n, clean)
+    except Exception as e:
+        print(f"[word_scoring] 答题证据加载失败: {e}")
+    return out
+
+
+MODE_NAMES = {
+    'easy': '温故知新',
+    'normal': '随堂听写',
+    'jhms': '笃学新知',
+    'hard': '深度拔高',
+    'hell': '错题巩固',
+}
+
+
+def load_word_detail(db, user_id, word_id):
+    """单个单词的作答明细 + 档位信息（口径与 load_word_evidence 完全一致）。
+
+    返回 dict：
+      n            总答题次数（一题一行）
+      clue_n       使用透视卡次数
+      clean_n      无卡作答次数 = n - clue_n
+      clean_right  无卡答对次数（= 引擎的 naked_hits）
+      clean_wrong  无卡答错次数
+      clue_right   用卡答对次数
+      clue_wrong   用卡答错次数（用过透视卡后仍答错，属弱证据，不计入无卡答错）
+      clean_rate   无卡正确率（0~1，无卡作答为 0 时 None）
+      real_rate    实际正确率 = clean_right / n（无卡答对 ÷ 总答题次数；用卡作答算分母不算分子，0~1）
+      clue_rate    用卡正确率（0~1，用卡作答为 0 时 None）
+      clue_share   透视卡使用率 = clue_n / n（0~1，n=0 时 None）
+      first_at/last_at  首次、最近作答时刻
+      days         有作答的天数
+      avg_dur      平均用时（秒）
+      modes        [(模式中文名, 次数)]，按次数降序；历史数据无模式记为空
+      tier/score/tier_a/gap/next_check_at/pick_count  来自 user_words
+    """
+    out = {
+        'n': 0, 'clue_n': 0, 'clean_n': 0, 'clean_right': 0, 'clean_wrong': 0,
+        'clue_right': 0, 'clue_wrong': 0,
+        'clean_rate': None, 'real_rate': None, 'clue_rate': None, 'clue_share': None,
+        'first_at': '', 'last_at': '',
+        'days': 0, 'avg_dur': None, 'modes': [],
+        'tier': '', 'score': None, 'tier_a': None, 'gap': None,
+        'next_check_at': '', 'pick_count': 0,
+    }
+    try:
+        wid = int(word_id)
+    except (TypeError, ValueError):
+        return out
+    if user_id is None:
+        return out
+
+    # ---- 作答明细 ----
+    rows = []
+    try:
+        rows = db.fetch_all(
+            "SELECT answer_time, is_correct, used_clue, duration, answer_mode "
+            "FROM words_answer_records WHERE user_id = ? AND word_id = ? "
+            "ORDER BY answer_time", [user_id, wid]) or []
+    except Exception as e:
+        print(f"[word_scoring] 单词作答明细加载失败: {e}")
+
+    n = clue_n = clean_right = clue_right = 0
+    durs, day_set = [], set()
+    mode_cnt = {}
+    first_at = last_at = ''
+    for r in rows:
+        n += 1
+        ok = _yes(_field(r, 'is_correct'))
+        clue = _yes(_field(r, 'used_clue'))
+        if clue:
+            clue_n += 1
+            if ok:
+                clue_right += 1
+        elif ok:
+            clean_right += 1
+        at = str(_field(r, 'answer_time') or '')
+        if at:
+            if not first_at or at < first_at:
+                first_at = at
+            if at > last_at:
+                last_at = at
+            day_set.add(at[:10])
+        dur = _field(r, 'duration')
+        try:
+            durs.append(float(dur))
+        except (TypeError, ValueError):
+            pass
+        m = str(_field(r, 'answer_mode') or '').strip()
+        if m:
+            mode_cnt[m] = mode_cnt.get(m, 0) + 1
+
+    out.update({
+        'n': n, 'clue_n': clue_n, 'clean_n': n - clue_n,
+        'clean_right': clean_right, 'clue_right': clue_right,
+        'clue_wrong': clue_n - clue_right,
+        'clean_wrong': (n - clue_n) - clean_right,
+        'clean_rate': (clean_right / (n - clue_n)) if (n - clue_n) > 0 else None,
+        'real_rate': (clean_right / n) if n > 0 else None,
+        'clue_rate': (clue_right / clue_n) if clue_n > 0 else None,
+        'clue_share': (clue_n / n) if n > 0 else None,
+        'first_at': first_at, 'last_at': last_at,
+        'days': len(day_set),
+        'avg_dur': (sum(durs) / len(durs)) if durs else None,
+        'modes': [(MODE_NAMES.get(k, k), v) for k, v in
+                  sorted(mode_cnt.items(), key=lambda kv: -kv[1])],
+    })
+
+    # ---- 档位信息 ----
+    try:
+        ur = db.fetch_one(
+            "SELECT COALESCE(mastery_status,'') AS s, mastery_score, tier_a, tier_gap, "
+            "COALESCE(next_check_at,'') AS nc, COALESCE(pick_count,0) AS pc "
+            "FROM user_words WHERE user_id = ? AND word_id = ?", [user_id, wid])
+        if ur:
+            out['tier'] = str(_field(ur, 's') or '').strip()
+            for key, src in (('score', 'mastery_score'), ('tier_a', 'tier_a'),
+                             ('gap', 'tier_gap'), ('pick_count', 'pc')):
+                v = _field(ur, src)
+                if v is not None:
+                    try:
+                        out[key] = float(v) if key in ('score', 'tier_a') else int(float(v))
+                    except (TypeError, ValueError):
+                        pass
+            out['next_check_at'] = str(_field(ur, 'nc') or '')
+    except Exception as e:
+        print(f"[word_scoring] 单词档位加载失败: {e}")
+    return out
+
+
 def clear_score_cache(user_id=None):
     """清除档位缓存（切换用户 / 本地重算档位后调用）"""
     for cache in (_SCORE_CACHE, _DETAIL_CACHE):

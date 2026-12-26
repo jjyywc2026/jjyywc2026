@@ -32,7 +32,7 @@
     3) 老熟人地板         -> Acc>=0.90 且 nd>=30 且 跨过>=60 天，分数不低于 0.55
 
 档位（判定顺序不可换）：
-    1) 陌生词   作答 <20 题
+    1) 陌生词   作答 <20 题  或  裸答对 <5 次（v3.6.0 新增第二条：用卡凑数词留在陌生词）
     2) 已精通   分数>=0.80 且 跨 30 天间隔 >=2 段 且 最大间隔 >=60 天
     3) 已掌握   分数>=0.80
     4) 待巩固   分数>=0.55
@@ -41,8 +41,8 @@
 
 from datetime import datetime, timedelta
 
-TIER_ENGINE_VERSION = "v3.5.1"
-TIER_SCHEMA = "t13"
+TIER_ENGINE_VERSION = "v3.6.0"
+TIER_SCHEMA = "t14"
 
 PARAMS = {
     # 权重
@@ -56,7 +56,10 @@ PARAMS = {
     # F
     "f_free_days": 5, "f_decay": 0.025, "f_zero_days": 45,
     # 阈值
-    "master_threshold": 0.80, "keep_threshold": 0.55, "unknown_min_answers": 20,
+    "master_threshold": 0.80, "keep_threshold": 0.55,
+    "unknown_min_answers": 20,
+    # 陌生词第二条硬门槛：干净裸答对次数不足此数，仍判陌生词（防"用卡凑数"混进初识期）
+    "unknown_min_naked": 5,
     # 精通附加条件
     "master_span_count": 2, "master_span_gap": 60, "span_days": 30,
     # 安全阀
@@ -225,7 +228,7 @@ def evaluate(events, now, params=None, is_new_word=False):
     s = min(1.0, max(0.0, s))
 
     # ---- 档位
-    if n < p["unknown_min_answers"]:
+    if n < p["unknown_min_answers"] or naked_hits < p["unknown_min_naked"]:
         tier = "陌生词"
     elif (s >= p["master_threshold"] and span_count >= p["master_span_count"]
           and gap_all >= p["master_span_gap"]):
