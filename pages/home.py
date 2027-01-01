@@ -358,6 +358,67 @@ class HomePage:
         except Exception as ex:
             print(f"[home] 加载更多记录: {ex}")
 
+    def _pet_entries_card(self):
+        """灵宠宝匣入口：全屏页，返回时回到首页。"""
+        def _entry(icon, title, subtitle, colors, on_click):
+            return ft.Container(
+                padding=12, border_radius=14, bgcolor=ft.Colors.WHITE,
+                shadow=ft.BoxShadow(blur_radius=8, color="#10000000"),
+                on_click=on_click,
+                content=ft.Row([
+                    ft.Container(
+                        width=38, height=38, border_radius=12,
+                        gradient=ft.LinearGradient(
+                            begin=ft.alignment.top_left,
+                            end=ft.alignment.bottom_right, colors=colors),
+                        content=ft.Icon(icon, size=19, color=ft.Colors.WHITE),
+                        alignment=ft.alignment.center),
+                    ft.Column([
+                        ft.Text(title, size=14, weight=ft.FontWeight.W_600,
+                                color=ft.Colors.BLUE_900),
+                        ft.Text(subtitle, size=10, color=ft.Colors.GREY_500,
+                                no_wrap=True),
+                    ], spacing=1, expand=True),
+                    ft.Icon(ft.Icons.CHEVRON_RIGHT, size=18,
+                            color=ft.Colors.GREY_400),
+                ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            )
+
+        return ft.Column([
+            _entry(
+                ft.Icons.INVENTORY_2, "灵宠宝匣",
+                "答题攒点 · 100 点 1 箱 · 贪心连环",
+                [ft.Colors.AMBER_400, ft.Colors.ORANGE_600],
+                self._open_pet_chest,
+            ),
+            ft.Container(height=8),
+            _entry(
+                ft.Icons.EGG_ALT, "孵化室",
+                "蛋篮 · 孵化仓 · 照料券 · 破壳待领",
+                [ft.Colors.BLUE_400, ft.Colors.INDIGO_500],
+                self._open_incubation,
+            ),
+        ], spacing=0)
+
+    def _open_pet_chest(self, e=None):
+        try:
+            from pages.pet_chest import open_pet_chest
+            open_pet_chest(self.page, self.user_data)
+        except Exception as ex:
+            print(f"[home] 打开宝匣失败: {ex}")
+
+    def _open_incubation(self, e=None):
+        try:
+            from pages.incubation import open_incubation
+            open_incubation(self.page, self.user_data)
+        except Exception as ex:
+            print(f"[home] 打开孵化室失败: {ex}")
+            try:
+                from ui_components import show_toast
+                show_toast(self.page, f"打开宝匣失败：{ex}", kind="error")
+            except Exception:
+                pass
+
     def _record_row(self, r):
         try:
             st = datetime.datetime.strptime(r['start'], "%Y-%m-%d %H:%M:%S")
@@ -595,6 +656,9 @@ class HomePage:
                 shadow=ft.BoxShadow(blur_radius=8, color="#1000000")),
         ], spacing=10)
         controls.append(card_row)
+
+        # ---------- 灵宠入口（宝匣 / 孵化室） ----------
+        controls.append(self._pet_entries_card())
 
         # 任务列表
         if d['tasks']:

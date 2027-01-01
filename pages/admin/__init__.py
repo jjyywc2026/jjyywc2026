@@ -4,6 +4,7 @@ from pages.admin.users import UserManagementTab
 from pages.admin.tasks import TaskManagementTab
 from pages.admin.score_history import ScoreHistoryTab
 from pages.admin.exchange import ExchangeManagementTab
+from pages.admin.exchange_history import ExchangeHistoryTab
 from pages.admin.words_settings import WordsSettingsTab
 from pages.admin.time_limits import TimeLimitsTab
 from pages.admin.guoxue import GuoxueManagementTab
@@ -24,6 +25,8 @@ from pages.admin.remote_control import RemoteControlTab
 from pages.admin.machine_status import MachineStatusTab
 from pages.admin.monitor_events import MonitorEventsTab
 from pages.admin.app_usage import AppUsageTab
+from pages.admin.incubation_config import IncubationConfigTab
+from pages.admin.pet_chest import PetChestSetupTab
 
 
 class AdminPage:
@@ -46,6 +49,7 @@ class AdminPage:
             ("辞海题库", ft.Icons.LIBRARY_BOOKS, CihaiMaterialTab),
             ("任务管理", ft.Icons.ASSIGNMENT, TaskManagementTab),
             ("商品管理", ft.Icons.SHOPPING_BAG, ExchangeManagementTab),
+            ("兑换历史", ft.Icons.RECEIPT_LONG, ExchangeHistoryTab),
             ("物品管理", ft.Icons.INVENTORY, ItemManagementTab),
             ("礼包配置", ft.Icons.CARD_GIFTCARD, GiftConfigTab),
             ("奖励规则", ft.Icons.STAR, RewardRulesTab),
@@ -58,6 +62,8 @@ class AdminPage:
             ("机器状态", ft.Icons.COMPUTER, MachineStatusTab),
             ("监控事件", ft.Icons.EVENT_NOTE, MonitorEventsTab),
             ("应用使用", ft.Icons.APPS, AppUsageTab),
+            ("孵化配置", ft.Icons.EGG_OUTLINED, IncubationConfigTab),
+            ("宝匣配置", ft.Icons.CARD_GIFTCARD, PetChestSetupTab),
             ("管理日志", ft.Icons.ADMIN_PANEL_SETTINGS, AdminLogsTab),
         ]
         self._tab_instances = {}   # {index: tab_instance}
@@ -148,7 +154,7 @@ class AdminPage:
 __all__ = [
     'AdminPage',
     'UserManagementTab', 'TaskManagementTab', 'ScoreHistoryTab',
-    'ExchangeManagementTab', 'WordsSettingsTab', 'TimeLimitsTab', 'GuoxueManagementTab',
+    'ExchangeManagementTab', 'ExchangeHistoryTab', 'WordsSettingsTab', 'TimeLimitsTab', 'GuoxueManagementTab',
     'RewardRulesTab', 'RewardDistributionTab', 'GiftConfigTab',
     'ItemManagementTab', 'RewardHistoryTab', 'OperationHistoryTab',
      'BackpackTab','AdminLogsTab','CihaiConfigTab','RemoteControlTab',

@@ -1,5 +1,11 @@
 # pages/my.py
 import flet as ft
+try:
+    from ui_components import show_toast as _toast
+except Exception:
+    def _toast(page, message, kind="info", duration=2.6):
+        page.open(ft.SnackBar(ft.Text(str(message)), duration=int(duration * 1000)))
+
 import os
 import asyncio
 import hashlib
@@ -330,9 +336,9 @@ class MyPage:
                     self._stars_text.update()
             except Exception:
                 pass
-            self.page.open(ft.SnackBar(ft.Text(msg), duration=2500))
+            _toast(self.page, msg)
         except Exception as ex:
-            self.page.open(ft.SnackBar(ft.Text(f"同步失败: {ex}"), duration=2500))
+            _toast(self.page, f"同步失败: {ex}", "error")
         finally:
             if hasattr(self.page, 'loading_overlay'):
                 self.page.loading_overlay.hide()
@@ -517,12 +523,7 @@ class MyPage:
                 new_h2 = hashlib.md5(new_h1.encode()).hexdigest()
                 db.execute("UPDATE users SET password = ? WHERE user_id = ?", [new_h2, uid])
                 self.page.close(dlg)
-                self.page.open(ft.SnackBar(
-                    content=ft.Row([
-                        ft.Icon(ft.Icons.CHECK_CIRCLE, size=16, color=ft.Colors.GREEN_500),
-                        ft.Text("密码修改成功", color=ft.Colors.GREEN_700),
-                    ], spacing=6),
-                    duration=2000))
+                _toast(self.page, "密码修改成功", "success")
             except Exception as ex:
                 _show_err(f"修改失败: {ex}")
                 submit_btn.disabled = False
@@ -602,20 +603,16 @@ class MyPage:
             # 开启：从登录缓存读取密码（10分钟内有效）
             _, pwd, _ = load_login_config()
             if not pwd:
-                self.page.open(ft.SnackBar(
-                    ft.Text("密码已过期，请重新登录后再开启记住密码"),
-                    duration=2000))
+                _toast(self.page, "密码已过期，请重新登录后再开启记住密码", "warn")
                 self._remember_switch.value = False
                 self._remember_switch.update()
                 return
             save_login_config(username, pwd, True)
-            self.page.open(ft.SnackBar(
-                ft.Text("已开启记住密码（有效期10分钟）"), duration=1500))
+            _toast(self.page, "已开启记住密码（有效期10分钟）", "success")
         else:
             # 关闭：清除密码，保留用户名
             save_login_config(username, "", False)
-            self.page.open(ft.SnackBar(
-                ft.Text("已关闭记住密码"), duration=1500))
+            _toast(self.page, "已关闭记住密码")
 
     # ============================================================
     # 日志查看
@@ -623,7 +620,7 @@ class MyPage:
     def _open_log_viewer(self, e):
         log_path = get_app_dir() / "startup_log.txt"
         if not log_path.exists():
-            self.page.open(ft.SnackBar(ft.Text("暂无日志文件"), duration=1500))
+            _toast(self.page, "暂无日志文件", "warn")
             return
         try:
             content = log_path.read_text(encoding="utf-8")
@@ -643,7 +640,7 @@ class MyPage:
 
         def copy_log(ev):
             self.page.set_clipboard(display)
-            self.page.open(ft.SnackBar(ft.Text("日志已复制到剪贴板"), duration=1500))
+            _toast(self.page, "日志已复制到剪贴板", "success")
 
         dlg = ft.AlertDialog(
             title=ft.Row([

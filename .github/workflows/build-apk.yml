@@ -7,8 +7,8 @@ on:
 
 env:
   APP_NAME: "单词学习"
-  VERSION: "1.6.3"
-  BUILD_NUMBER: "32"
+  VERSION: "1.7.0"
+  BUILD_NUMBER: "33"
 
 jobs:
   build-apk:
@@ -59,7 +59,9 @@ jobs:
             --build-number ${{ env.BUILD_NUMBER }} \
             --android-permissions INTERNET=True \
             --android-permissions ACCESS_NETWORK_STATE=True \
-            --exclude "*.bat" "*.spec" "test_*.py" "storage" "dist" \
+            --exclude "*.bat" "*.spec" "test_*.py" "_t_*.py" "_q_*.py" \
+              "push_via_api.py" "push_build.py" "previews" "docs" "build" "dist" \
+              "storage" "*.log" "*.db" "*.bak_scroll_*" "icon.png.png" \
             -v
 
       - name: Find APK
@@ -71,9 +73,10 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wordlearning-apk-v1.6.3
+          name: wordlearning-apk-v1.7.0
           path: |
             build/apk/**/*.apk
             build/**/*.apk
           if-no-files-found: error
           retention-days: 30
+

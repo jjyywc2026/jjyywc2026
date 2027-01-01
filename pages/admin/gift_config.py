@@ -34,9 +34,11 @@ class GiftConfigTab(AdminBaseTab):
                 sql = """SELECT i.id, i.name, i.category, i.quality, i.value, i.description,
                               (SELECT COUNT(*) FROM gift_pack_rules g WHERE g.gift_item_id=i.id) as cfg_count,
                               (SELECT COALESCE(SUM(drop_probability),0) FROM gift_pack_rules g WHERE g.gift_item_id=i.id) as total_prob,
-                              (SELECT GROUP_CONCAT(ii.name, '、') FROM gift_pack_rules g
-                               LEFT JOIN items ii ON g.drop_item_id=ii.id
-                               WHERE g.gift_item_id=i.id ORDER BY g.drop_probability DESC LIMIT 5) as drop_names
+                              (SELECT GROUP_CONCAT(x.name, '、') FROM
+                                  (SELECT ii.name AS name FROM gift_pack_rules g
+                                   LEFT JOIN items ii ON g.drop_item_id=ii.id
+                                   WHERE g.gift_item_id=i.id
+                                   ORDER BY g.drop_probability DESC, g.id LIMIT 5) x) as drop_names
                        FROM items i
                        WHERE i.category='礼包'"""
                 params = []

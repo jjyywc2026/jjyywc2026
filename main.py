@@ -55,7 +55,7 @@ _flog(f"日志文件路径: {_LOG_FILE}")
 # ===== 所有重量级 import 用 try/except 包裹，失败也能写日志 =====
 _import_errors = []
 try:
-    from ui_components import LoadingOverlay
+    from ui_components import LoadingOverlay, install_dialog_toast_sink
     _flog("import ui_components OK")
 except Exception as e:
     _import_errors.append(f"ui_components: {e}")
@@ -260,6 +260,13 @@ def main(page: ft.Page):
         page.theme_mode = ft.ThemeMode.LIGHT
         page.bgcolor = ft.Colors.WHITE
         page.padding = 0
+
+        # 让所有编辑弹窗内部顶端自带提示槽，提示就不会被弹窗挡住
+        try:
+            install_dialog_toast_sink(page)
+            _flog("install_dialog_toast_sink OK")
+        except Exception as _e:
+            _flog(f"install_dialog_toast_sink FAIL: {_e}")
 
         # ---------- 退出确认弹窗 + 后台10分钟超时 ----------
         _exit_dlg = {"ref": None}

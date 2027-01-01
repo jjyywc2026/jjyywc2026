@@ -1,5 +1,11 @@
 # pages/heatmap.py
 import flet as ft
+try:
+    from ui_components import show_toast as _toast
+except Exception:
+    def _toast(page, message, kind="info", duration=2.6):
+        page.open(ft.SnackBar(ft.Text(str(message)), duration=int(duration * 1000)))
+
 import datetime
 import asyncio
 import time
@@ -54,38 +60,15 @@ class HeatmapPage:
         """只认显式选中的用户；“全部用户”不自动回退到登录用户"""
         return self.selected_user_id
 
-    def _daily_consistent(self, uid):
-        """日聚合表是否可用：只校验“没缺数”，不要求与作答表完全相等。
-
-        user_word_daily.attempts 记的是提交次数（同一题重试会累加），
-        words_answer_records 记的是题数，天然 attempts >= 题数。
-        旧逻辑要求两者相等，正常用户也会恒为 False，白白回退去扫 17 万行作答表。
-        """
-        try:
-            drow = self.db.fetch_one(
-                "SELECT COALESCE(SUM(attempts),0) as attempts, MAX(day) as last_day "
-                "FROM user_word_daily WHERE user_id=?", [uid]
-            )
-            rrow = self.db.fetch_one(
-                "SELECT COUNT(*) as cnt, MAX(substr(answer_time,1,10)) as last_day "
-                "FROM words_answer_records WHERE user_id=?", [uid]
-            )
-            daily_total = int(drow['attempts'] or 0) if drow else 0
-            record_total = int(rrow['cnt'] or 0) if rrow else 0
-            daily_last = str(drow['last_day'] or '') if drow else ''
-            record_last = str(rrow['last_day'] or '') if rrow else ''
-            # 日表条数少于题数 = 日表缺数据；日表最后一天落后 = 没同步到今天。
-            ok = (daily_total >= record_total and daily_last >= record_last)
-            if not ok:
-                print(f"[heatmap] 日聚合缺数 user={uid}: "
-                      f"daily={daily_total}/{daily_last}, records={record_total}/{record_last}，回退作答表")
-            return ok
-        except Exception as e:
-            print(f"[heatmap] 日聚合自检失败，回退作答表: {e}")
-            return False
-
     def _get_daily_data(self, year):
-        """按天聚合学习次数：优先 user_word_daily，不一致时回退 words_answer_records"""
+        """按天聚合「实际答题次数」：以逐题作答记录为准。
+
+        口径说明：一道题记一次，同一题错答重来不重复计数。
+        以前优先读 user_word_daily.attempts，那个字段记的是提交次数，
+        错题重答一次就多算一次，热力图会比真实题数虚高，所以改成主口径走
+        words_answer_records；只有该年在作答表里完全查不到时，才退回日聚合兜底
+        （老账号早期可能只留了日聚合，没有逐题记录）。
+        """
         now = time.time()
         ver = _data_version()
         if self._daily_ver != ver:
@@ -102,31 +85,42 @@ class HeatmapPage:
             self._daily_cache[year] = (now, data)
             return data
 
+        rows = []
         try:
-            use_daily = self._daily_consistent(uid)
-            if use_daily:
+            rows = self.db.fetch_all(
+                "SELECT substr(answer_time,1,10) as d, COUNT(*) as cnt "
+                "FROM words_answer_records "
+                "WHERE user_id = ? AND answer_time >= ? AND answer_time < ? "
+                "GROUP BY substr(answer_time,1,10) ORDER BY d",
+                [uid, f"{year}-01-01", f"{year + 1}-01-01"]
+            )
+        except Exception as e:
+            print(f"[heatmap] 作答表查询失败 user={uid} {year}: {e}")
+            rows = []
+
+        if not rows:
+            # 兜底：该年没有逐题记录时，退回日聚合（口径偏提交次数，但总比空图好）
+            try:
                 rows = self.db.fetch_all(
-                    "SELECT day, SUM(attempts) as cnt FROM user_word_daily "
+                    "SELECT day as d, SUM(attempts) as cnt FROM user_word_daily "
                     "WHERE user_id=? AND day>=? AND day<=? "
                     "GROUP BY day ORDER BY day",
                     [uid, f"{year}-01-01", f"{year}-12-31"]
                 )
-            else:
-                rows = self.db.fetch_all(
-                    "SELECT substr(answer_time,1,10) as d, COUNT(*) as cnt "
-                    "FROM words_answer_records "
-                    "WHERE user_id = ? AND substr(answer_time,1,4) = ? "
-                    "GROUP BY substr(answer_time,1,10) ORDER BY d",
-                    [uid, str(year)]
-                )
+                if rows:
+                    print(f"[heatmap] user={uid} {year} 无逐题记录，回退日聚合")
+            except Exception as e:
+                print(f"[heatmap] 日聚合兜底失败 user={uid} {year}: {e}")
+                rows = []
+
+        try:
             today = datetime.date.today()
             for r in rows:
-                key = r['day'] if use_daily else r['d']
-                d = datetime.date.fromisoformat(str(key)[:10])
+                d = datetime.date.fromisoformat(str(r['d'])[:10])
                 if d <= today:
                     data[d] = int(r['cnt'] or 0)
         except Exception as e:
-            print(f"[heatmap] 日数据加载失败: {e}")
+            print(f"[heatmap] 日数据整理失败: {e}")
 
         self._daily_cache[year] = (now, data)
         return data
@@ -300,9 +294,9 @@ class HeatmapPage:
                                     weight=ft.FontWeight.W_700 if is_today else ft.FontWeight.W_500,
                                     text_align=ft.TextAlign.CENTER),
                     alignment=ft.alignment.center,
-                    tooltip=f"{d.strftime('%Y-%m-%d')}\n学习次数: {cnt}",
+                    tooltip=f"{d.strftime('%Y-%m-%d')}\n答题次数: {cnt}",
                     on_click=lambda e, dd=d, c=cnt: self._snack(
-                        f"{dd.strftime('%Y-%m-%d')} 学习次数: {c}"),
+                        f"{dd.strftime('%Y-%m-%d')} 答题次数: {c}"),
                 ))
             while len(cells) % 7 != 0:
                 cells.append(ft.Container(width=cell, height=cell))
@@ -329,7 +323,7 @@ class HeatmapPage:
             ft.Container(height=8),
         ]
         for idx, (ws, we, total) in enumerate(weekly):
-            tip = f"第{idx+1}周 ({ws.strftime('%m/%d')}-{we.strftime('%m/%d')})\n学习次数: {total}"
+            tip = f"第{idx+1}周 ({ws.strftime('%m/%d')}-{we.strftime('%m/%d')})\n答题次数: {total}"
             rows.append(self._bar_row(f"第{idx+1}周", total, max_val, tip))
 
         rows.append(ft.Container(height=10))
@@ -363,7 +357,7 @@ class HeatmapPage:
             ft.Container(height=14),
         ]
         for m, total, avg, active in monthly:
-            tip = f"{m}月\n学习次数: {total}\n日均: {avg:.1f}\n活跃天数: {active}"
+            tip = f"{m}月\n答题次数: {total}\n日均: {avg:.1f}\n活跃天数: {active}"
             rows.append(self._bar_row(f"{m}月", total, max_val, tip))
 
         rows.append(ft.Container(height=10))
@@ -478,14 +472,8 @@ class HeatmapPage:
                     return name
         return self.user_data.get("username", "未知")
 
-    def _snack(self, msg):
-        sb = ft.SnackBar(content=ft.Text(msg), duration=2000)
-        try:
-            self.page.open(sb)
-        except AttributeError:
-            self.page.snack_bar = sb
-            sb.open = True
-            self.page.update()
+    def _snack(self, msg, kind="info"):
+        _toast(self.page, msg, kind)
 
     def _load_user_list(self):
         if not self.is_admin:

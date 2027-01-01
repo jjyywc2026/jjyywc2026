@@ -16,6 +16,9 @@ COMMANDS = [
     ('resume',   '恢复监控', ft.Icons.PLAY_CIRCLE,    '#43A047', '恢复监控判定'),
 ]
 
+# 命令历史每页条数
+_CMD_PAGE = 20
+
 
 class RemoteControlTab(AdminBaseTab):
     """远程控制：向 control_commands 表发送命令，客户端轮询执行"""
@@ -43,6 +46,12 @@ class RemoteControlTab(AdminBaseTab):
         self._rw_confirm_box = None
         self._rw_confirm_text = None
         self._rw_pending_scope = None
+        # 命令历史分页：每页 20 条，“加载更多”累加
+        self._cmd_limit = _CMD_PAGE
+        self._cmd_more = False
+        self._all_cmds = []
+        self._stat_vals = {}
+        self._more_bar = None
 
     def build(self):
         self._content = ft.Column(spacing=10, expand=True, scroll=ft.ScrollMode.ADAPTIVE)
@@ -230,7 +239,11 @@ class RemoteControlTab(AdminBaseTab):
             on_click=self._send_exit_timer)
 
         # ---- 历史列表 ----
-        self._history_list = ft.ListView(spacing=3, expand=True)
+        # 外层 Column 本身可滚动，这里用普通 Column 承载条目：
+        # 原来套 ListView(expand=True) 会出现“里外都能滚”的双层滚动，
+        # 且分页后条目变多也放不进固定高度。
+        self._history_list = ft.Column(spacing=3)
+        self._more_bar = ft.Container(content=ft.Row([]), padding=ft.padding.symmetric(vertical=2))
         self._loading_ring = ft.ProgressRing(width=16, height=16, visible=False)
 
         refresh_row = ft.Row([
@@ -292,7 +305,9 @@ class RemoteControlTab(AdminBaseTab):
                 border=ft.border.all(0.5, ft.Colors.GREY_200),
             ),
             refresh_row,
+            self._build_stats(),
             self._history_list,
+            self._more_bar,
         ]
         await self._rw_refresh_info(update_only=True)
         self.page.update()
@@ -753,8 +768,15 @@ class RemoteControlTab(AdminBaseTab):
             self._do_send, cmd, f"定时退出={n}分钟", tid, mid,
             success_msg=f"已发送定时退出={n}分钟 → {target}", loading_msg="发送中...")
 
-    async def _load_history(self):
-        """加载最近50条命令历史（含目标用户名）"""
+    async def _load_history(self, reset=True):
+        """加载命令历史（每页 20 条，可“加载更多”），reset=True 时顺带刷新统计"""
+        await asyncio.sleep(0.05)
+        if reset:
+            self._cmd_limit = _CMD_PAGE
+        else:
+            # 点“加载更多”就多要一页，否则永远只拿到第一页
+            self._cmd_limit += _CMD_PAGE
+        limit = self._cmd_limit
         self._loading_ring.visible = True
         try:
             if self._loading_ring.page is not None:
@@ -767,12 +789,14 @@ class RemoteControlTab(AdminBaseTab):
                 # 自动标记：超过5分钟未执行的命令设为过期(processed=3)，与桌面端一致。
                 # 必须用本地时间（UTC+8）比较：created_at 存的是本地时间字符串，
                 # 原来用 julianday('now')（UTC）会慢 8 小时，导致命令永远判不到过期。
-                now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                cutoff = (datetime.datetime.now() - datetime.timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
-                self.db.execute(
-                    "UPDATE control_commands SET processed=3, processed_at=?, "
-                    "result=COALESCE(NULLIF(result,''), '超过5分钟未执行，已自动作废') "
-                    "WHERE processed=0 AND created_at < ?", (now_str, cutoff))
+                # 只在整页刷新时跑这条写操作，翻页时省掉一次云端往返。
+                if reset:
+                    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    cutoff = (datetime.datetime.now() - datetime.timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+                    self.db.execute(
+                        "UPDATE control_commands SET processed=3, processed_at=?, "
+                        "result=COALESCE(NULLIF(result,''), '超过5分钟未执行，已自动作废') "
+                        "WHERE processed=0 AND created_at < ?", (now_str, cutoff))
                 rows = self.db.fetch_all(
                     "SELECT cc.id, cc.command, cc.created_at, cc.processed, cc.processed_at, "
                     "cc.user_id, cc.machine_id, cc.restart_minutes, cc.result, u.username, "
@@ -780,19 +804,39 @@ class RemoteControlTab(AdminBaseTab):
                     "FROM control_commands cc "
                     "LEFT JOIN users u ON cc.user_id=u.user_id "
                     "LEFT JOIN machine_status ms ON cc.machine_id=ms.machine_id "
-                    "ORDER BY cc.created_at DESC LIMIT 50")
-                # 验真：reset_warning 必须能在事件表找到对应 warning_reset，否则是旧版假成功
-                try:
+                    "ORDER BY cc.created_at DESC LIMIT ?", [limit + 1])
+                # 验真：reset_warning 必须能在事件表找到对应 warning_reset，否则是旧版假成功。
+                # 只在当前页确实有“已执行的 reset_warning”时才查，并且按最早的那条命令时间取窗口：
+                # 原来无条件把 monitor_events 整表拉下来（云端已 5100+ 条），刷新一次就多传几百 KB。
+                floors = []
+                for r in rows or []:
+                    if str(r.get('command') or '').startswith('reset_warning') and \
+                            str(r.get('processed')) in ('1', '1.0'):
+                        c0 = str(r.get('created_at') or '')[:19]
+                        if c0:
+                            floors.append(event_floor(c0))
+                resets = []
+                if floors:
                     resets = self.db.fetch_all(
                         "SELECT machine_id, current_user_id, created_at FROM monitor_events "
-                        "WHERE event_type='warning_reset'") or []
-                except Exception:
-                    resets = []
-                return rows, resets, None
+                        "WHERE event_type='warning_reset' AND created_at >= ? "
+                        "ORDER BY created_at DESC LIMIT 500", [min(floors)]) or []
+                stats = None
+                if reset:
+                    try:
+                        stats = self.db.fetch_one(
+                            "SELECT COUNT(*) AS total, "
+                            "COALESCE(SUM(CASE WHEN processed=0 THEN 1 ELSE 0 END), 0) AS waiting, "
+                            "COALESCE(SUM(CASE WHEN processed=1 THEN 1 ELSE 0 END), 0) AS done, "
+                            "COALESCE(SUM(CASE WHEN processed=3 THEN 1 ELSE 0 END), 0) AS expired "
+                            "FROM control_commands")
+                    except Exception:
+                        stats = None
+                return rows, resets, stats, None
             except Exception as e:
-                return None, [], str(e)
+                return None, [], None, str(e)
 
-        rows, resets, err = await asyncio.to_thread(_query)
+        rows, resets, stats, err = await asyncio.to_thread(_query)
         self._loading_ring.visible = False
         try:
             if self._loading_ring.page is not None:
@@ -803,7 +847,76 @@ class RemoteControlTab(AdminBaseTab):
         if err:
             self.snack(f"加载失败: {err}")
             return
+        if stats:
+            for key in ('total', 'waiting', 'done', 'expired'):
+                lbl = (self._stat_vals or {}).get(key)
+                if lbl is not None:
+                    try:
+                        lbl.value = str(int(stats.get(key) or 0))
+                    except (TypeError, ValueError):
+                        lbl.value = '0'
+        rows = rows or []
+        self._cmd_more = len(rows) > limit
+        # 每次都是从最新一条往下取，直接覆盖，避免“加载更多”时头部重复
+        self._all_cmds = list(rows[:limit])
+        self._render_history(self._all_cmds, resets)
+        self._update_more_bar()
+        try:
+            self._history_list.update()
+            self._more_bar.update()
+        except Exception:
+            pass
+        self.page.update()
 
+    def _update_more_bar(self):
+        if not self._more_bar:
+            return
+        if self._cmd_more:
+            btn = ft.ElevatedButton(
+                "加载更多", icon=ft.Icons.EXPAND_MORE,
+                on_click=lambda e: self.page.run_task(self._load_history, False),
+                style=ft.ButtonStyle(bgcolor=ft.Colors.BLUE_50, color=ft.Colors.BLUE_700,
+                                     shape=ft.RoundedRectangleBorder(radius=8),
+                                     padding=ft.padding.symmetric(horizontal=14, vertical=6)))
+            self._more_bar.content = ft.Row([btn], alignment=ft.MainAxisAlignment.CENTER)
+        elif self._all_cmds:
+            total = ''
+            lbl = (self._stat_vals or {}).get('total')
+            if lbl is not None and lbl.value not in ('', '0'):
+                total = f" / 共 {lbl.value} 条"
+            self._more_bar.content = ft.Row([
+                ft.Text(f"已显示 {len(self._all_cmds)} 条{total}", size=10,
+                        color=ft.Colors.GREY_500)
+            ], alignment=ft.MainAxisAlignment.CENTER)
+        else:
+            self._more_bar.content = ft.Row([])
+
+    def _build_stats(self):
+        """顶部统计：命令总数 / 等待执行 / 已执行 / 已过期"""
+        self._stat_vals = {}
+
+        def tile(key, label, color):
+            val = ft.Text("0", size=14, weight=ft.FontWeight.BOLD, color=color)
+            self._stat_vals[key] = val
+            return ft.Container(
+                content=ft.Column([
+                    val,
+                    ft.Text(label, size=9, color=ft.Colors.GREY_600),
+                ], spacing=0, tight=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                expand=True, padding=ft.padding.symmetric(vertical=4),
+                bgcolor=self._hex_bg(color, 0.10), border_radius=8)
+
+        return ft.Container(
+            content=ft.Row([
+                tile('total', '命令总数', '#1565C0'),
+                tile('waiting', '等待执行', '#EF6C00'),
+                tile('done', '已执行', '#2E7D32'),
+                tile('expired', '已过期', '#757575'),
+            ], spacing=4),
+            padding=4, bgcolor=ft.Colors.WHITE, border_radius=10)
+
+    def _render_history(self, rows, resets):
         cmd_name = {c: n for c, n, _, _, _ in COMMANDS}
 
         tiles = []
@@ -955,7 +1068,6 @@ class RemoteControlTab(AdminBaseTab):
             tiles.append(self._empty("暂无命令记录"))
 
         self._history_list.controls = tiles
-        self.page.update()
 
     def _delete_command(self, cmd_id):
         """删除一条未执行的远程命令"""

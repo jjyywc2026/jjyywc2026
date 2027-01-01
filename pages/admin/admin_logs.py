@@ -1,6 +1,8 @@
 # pages/admin/admin_logs.py
 import flet as ft
 import json
+from datetime import datetime
+
 from .base import AdminBaseTab
 
 # 操作类型中文名映射
@@ -157,6 +159,7 @@ class AdminLogsTab(AdminBaseTab):
         return ft.Column([
             ft.Row([self._keyword_tf, self._type_dd, self._search_ring, btn],
                    spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            self._build_stats(),
             self._summary,
             self._list_view,
         ], spacing=4, expand=True)
@@ -177,6 +180,44 @@ class AdminLogsTab(AdminBaseTab):
         self._expanded.clear()
         await self._load(None, "全部")
 
+    def _where(self, keyword, op_type):
+        """筛选条件集中一处，列表和统计共用，避免两边口径走偏"""
+        sql, params = " WHERE 1=1", []
+        if op_type and op_type != "全部":
+            sql += " AND operation_type=?"
+            params.append(op_type)
+        if keyword:
+            sql += (" AND (details LIKE ? OR target_name LIKE ? OR admin_name LIKE ? "
+                    "OR operation_type LIKE ? OR target_type LIKE ? OR CAST(target_id AS TEXT) LIKE ?)")
+            kw = f"%{keyword}%"
+            params.extend([kw, kw, kw, kw, kw, kw])
+        return sql, params
+
+    def _build_stats(self):
+        """顶部统计：日志条数 / 今日 / 类型数 / 操作人（跟随筛选）"""
+        self._stat_vals = {}
+
+        def tile(key, label, color):
+            val = ft.Text("0", size=14, weight=ft.FontWeight.BOLD, color=color)
+            self._stat_vals[key] = val
+            return ft.Container(
+                content=ft.Column([
+                    val,
+                    ft.Text(label, size=9, color=ft.Colors.GREY_600),
+                ], spacing=0, tight=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                expand=True, padding=ft.padding.symmetric(vertical=4),
+                bgcolor=self._hex_bg(color, 0.10), border_radius=8)
+
+        return ft.Container(
+            content=ft.Row([
+                tile('total', '日志条数', '#1565C0'),
+                tile('today', '今日', '#2E7D32'),
+                tile('types', '操作类型', '#EF6C00'),
+                tile('admins', '操作人', '#8E24AA'),
+            ], spacing=4),
+            padding=4, bgcolor=ft.Colors.WHITE, border_radius=10)
+
     async def _load(self, keyword, op_type):
         import asyncio
         await asyncio.sleep(0.05)
@@ -186,29 +227,39 @@ class AdminLogsTab(AdminBaseTab):
 
         def _query():
             try:
-                sql = "SELECT * FROM admin_operation_logs WHERE 1=1"
-                params = []
-                if op_type and op_type != "全部":
-                    sql += " AND operation_type=?"
-                    params.append(op_type)
-                if keyword:
-                    sql += (" AND (details LIKE ? OR target_name LIKE ? OR admin_name LIKE ? "
-                            "OR operation_type LIKE ? OR target_type LIKE ? OR CAST(target_id AS TEXT) LIKE ?)")
-                    kw = f"%{keyword}%"
-                    params.extend([kw, kw, kw, kw, kw, kw])
-                sql += " ORDER BY operation_time DESC, id DESC LIMIT ?"
-                params.append(20)
-                return self.db.fetch_all(sql, params), None
+                where, params = self._where(keyword, op_type)
+                # 多取 1 条判断“还有更多”，正好整页时不会多弹一次空请求
+                rows = self.db.fetch_all(
+                    "SELECT * FROM admin_operation_logs" + where +
+                    " ORDER BY operation_time DESC, id DESC LIMIT ?", params + [20 + 1])
+                today = datetime.now().strftime('%Y-%m-%d 00:00:00')
+                stats = self.db.fetch_one(
+                    "SELECT COUNT(*) AS total, "
+                    "COALESCE(SUM(CASE WHEN operation_time >= ? THEN 1 ELSE 0 END), 0) AS today, "
+                    "COUNT(DISTINCT operation_type) AS types, "
+                    "COUNT(DISTINCT admin_name) AS admins "
+                    "FROM admin_operation_logs" + where, [today] + params)
+                return rows, stats, None
             except Exception as e:
-                return None, str(e)
+                return None, None, str(e)
 
-        rows, err = await asyncio.to_thread(_query)
+        rows, stats, err = await asyncio.to_thread(_query)
         if err:
             self.snack(f"加载失败: {err}")
             self._search_ring.visible = False
             return
-        self._loaded = len(rows or [])
-        self._has_more = self._loaded >= 20
+        if stats:
+            for key in ('total', 'today', 'types', 'admins'):
+                lbl = (self._stat_vals or {}).get(key)
+                if lbl is not None:
+                    try:
+                        lbl.value = str(int(stats.get(key) or 0))
+                    except (TypeError, ValueError):
+                        lbl.value = '0'
+        rows = rows or []
+        self._has_more = len(rows) > 20
+        rows = rows[:20]
+        self._loaded = len(rows)
         self._last_rows = list(rows or [])
         self._render_rows(rows, replace=True)
         self._search_ring.visible = False
@@ -228,19 +279,10 @@ class AdminLogsTab(AdminBaseTab):
 
         def _query():
             try:
-                sql = "SELECT * FROM admin_operation_logs WHERE 1=1"
-                params = []
-                if op_type and op_type != "全部":
-                    sql += " AND operation_type=?"
-                    params.append(op_type)
-                if keyword:
-                    sql += (" AND (details LIKE ? OR target_name LIKE ? OR admin_name LIKE ? "
-                            "OR operation_type LIKE ? OR target_type LIKE ? OR CAST(target_id AS TEXT) LIKE ?)")
-                    kw = f"%{keyword}%"
-                    params.extend([kw, kw, kw, kw, kw, kw])
-                sql += " ORDER BY operation_time DESC, id DESC LIMIT ? OFFSET ?"
-                params.extend([20, offset])
-                return self.db.fetch_all(sql, params), None
+                where, params = self._where(keyword, op_type)
+                sql = ("SELECT * FROM admin_operation_logs" + where +
+                       " ORDER BY operation_time DESC, id DESC LIMIT ? OFFSET ?")
+                return self.db.fetch_all(sql, params + [20 + 1, offset]), None
             except Exception as e:
                 return None, str(e)
 
@@ -248,6 +290,9 @@ class AdminLogsTab(AdminBaseTab):
         if err:
             self.snack(f"加载失败: {err}")
             return
+        rows = rows or []
+        self._has_more = len(rows) > 20
+        rows = rows[:20]
         if not rows:
             self._has_more = False
         else:

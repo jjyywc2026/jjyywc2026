@@ -279,20 +279,36 @@ class RewardService:
         old = int(existing['quantity'] or 0)
         self.db.execute("UPDATE user_items SET quantity=? WHERE user_id=? AND item_id=?",
                         [new_quantity, user_id, item_id])
-        self.db.execute(
-            """INSERT INTO item_operation_history
-               (user_id, operation_type, item_id, quantity, details, operation_time)
-               VALUES (?, 'admin_edit', ?, ?, '修改数量 %d→%d' % (old, new_quantity), ?)""",
-            [user_id, item_id, new_quantity - old, self._now()])
+        # details 必须走参数绑定。之前把 "修改数量 %d→%d" % (...) 直接写进 SQL，
+        # 那段字面量根本没被 Python 格式化（在引号里面），SQLite 把 % 当取模、
+        # 把 old 当列名，于是报 “no such column: old”。
+        history_ok = True
+        try:
+            self.db.execute(
+                """INSERT INTO item_operation_history
+                   (user_id, operation_type, item_id, quantity, details, operation_time)
+                   VALUES (?, 'admin_edit', ?, ?, ?, ?)""",
+                [user_id, item_id, new_quantity - old,
+                 '修改数量 %d→%d' % (old, new_quantity), self._now()])
+        except Exception as e:
+            # 数量已经改成功了，历史写失败不能再让上层以为整体失败，
+            # 否则会出现“以为没改、实际已改”的对账灾难。
+            history_ok = False
+            print(f"[背包] 修改数量成功但历史写入失败 uid={user_id} item={item_id}: {e}")
         item = self.db.fetch_one("SELECT name FROM items WHERE id=?", [item_id])
         iname = item['name'] if item else f'物品{item_id}'
         item4 = self.db.fetch_one("SELECT name, quality FROM items WHERE id=?", [item_id])
         q4 = item4.get('quality','') if item4 else ''
         qtag4 = f'[{q4}]' if q4 else ''
         admin_name = getattr(self, 'page', None) and getattr(self.page, '_user_data', {}).get('username', '管理员') or '管理员'
-        self.db.add_user_message(user_id, '背包变更',
-            f'{qtag4}{iname}\n数量：{old} → {new_quantity}\n操作人：{admin_name}', 'backpack')
-        return True, f"数量已更新为 {new_quantity}"
+        try:
+            self.db.add_user_message(user_id, '背包变更',
+                f'{qtag4}{iname}\n数量：{old} → {new_quantity}\n操作人：{admin_name}', 'backpack')
+        except Exception as e:
+            print(f"[背包] 站内信发送失败 uid={user_id} item={item_id}: {e}")
+        if history_ok:
+            return True, f"数量已更新为 {new_quantity}"
+        return True, f"数量已更新为 {new_quantity}（操作历史未写入，请截图留证）"
 
     def delete_backpack_item(self, user_id, item_id, operator="管理员"):
         """删除用户背包物品"""

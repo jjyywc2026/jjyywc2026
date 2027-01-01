@@ -1,5 +1,11 @@
 # pages/cihai.py
 import flet as ft
+try:
+    from ui_components import show_toast as _toast
+except Exception:
+    def _toast(page, message, kind="info", duration=2.6):
+        page.open(ft.SnackBar(ft.Text(str(message)), duration=int(duration * 1000)))
+
 import asyncio
 import datetime
 from collections import defaultdict
@@ -166,7 +172,7 @@ class CihaiPage:
                                  gradient=self._bar_grad(), border_radius=5),
                 ]),
                 tooltip=tip,
-                on_click=lambda e, t=tip: self.page.open(ft.SnackBar(content=ft.Text(t), duration=2000))),
+                on_click=lambda e, t=tip: _toast(self.page, t)),
             ft.Container(width=44, content=ft.Text(f"{value:.1f}{value_suffix}" if isinstance(value, float) else f"{value}{value_suffix}", size=10, color=_C.TEXT,
                             weight=ft.FontWeight.W_600, text_align=ft.TextAlign.RIGHT, no_wrap=True)),
         ], spacing=5, vertical_alignment=ft.CrossAxisAlignment.CENTER)
@@ -327,8 +333,7 @@ class CihaiPage:
                     border=ft.border.all(2, "white"),
                     shadow=ft.BoxShadow(blur_radius=3, color="#30000000", offset=ft.Offset(0, 1)),
                     tooltip=tip,
-                    on_click=lambda e, t=tip: self.page.open(
-                        ft.SnackBar(content=ft.Text(t), duration=2000))),
+                    on_click=lambda e, t=tip: _toast(self.page, t)),
                 ft.Container(width=2, height=stem_h,
                     gradient=ft.LinearGradient(
                         begin=ft.alignment.top_center, end=ft.alignment.bottom_center,

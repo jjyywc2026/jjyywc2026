@@ -1,4 +1,7 @@
 # pages/admin/operation_history.py
+import asyncio
+import datetime
+
 import flet as ft
 import json as _json
 from .base import AdminBaseTab
@@ -14,11 +17,32 @@ TYPE_META = {
     'open_gift':       {'name': '开启礼包', 'color': '#EC407A', 'icon': ft.Icons.CARD_GIFTCARD},
     'open_gift_extra': {'name': '掉落明细', 'color': '#AB47BC', 'icon': ft.Icons.CARD_GIFTCARD},
     'synthesize':      {'name': '合成',     'color': '#8E24AA', 'icon': ft.Icons.BUILD},
+    'use_key':         {'name': '使用钥匙', 'color': '#00ACC1', 'icon': ft.Icons.VPN_KEY},
+    'admin_grant':     {'name': '管理员发放','color': '#5E35B1', 'icon': ft.Icons.REDEEM},
     'admin_delete':    {'name': '管理员删除','color': '#E53935', 'icon': ft.Icons.DELETE},
     'admin_edit':      {'name': '管理员修改','color': '#1565C0', 'icon': ft.Icons.EDIT},
 }
 
 ALL_TYPES = [k for k in TYPE_META.keys() if k != 'open_gift_extra']
+
+
+def _parse_day(text, label):
+    """日期筛选统一收口成 YYYY-MM-DD；空串=不限，认不出返回错误文案。"""
+    raw = str(text or '').strip().replace('/', '-').replace('.', '-')
+    if not raw:
+        return '', None
+    for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S'):
+        try:
+            return datetime.datetime.strptime(raw, fmt).strftime('%Y-%m-%d'), None
+        except ValueError:
+            continue
+    return '', f"{label}请按 YYYY-MM-DD 填写"
+
+
+def _next_day(day):
+    """结束日期用「小于次日零点」，兼容带毫秒的时间串。"""
+    return (datetime.datetime.strptime(day, '%Y-%m-%d')
+            + datetime.timedelta(days=1)).strftime('%Y-%m-%d 00:00:00')
 
 
 class OperationHistoryTab(AdminBaseTab):
@@ -29,11 +53,68 @@ class OperationHistoryTab(AdminBaseTab):
         self._list_view = None
         self._user_tf = None
         self._type_dd = None
+        self._start_tf = None
+        self._end_tf = None
+        self._stat_vals = {}
         self._current_uid = None
         self._current_type = "全部"
+        self._current_start = ''
+        self._current_end = ''
         self._loaded = 0
         self._has_more = True
         self._search_ring = None
+
+    # ---------- UI ----------
+    def _date_button(self, field, title):
+        def pick(e):
+            cur = (field.value or '').strip()
+            try:
+                init = datetime.datetime.strptime(cur, '%Y-%m-%d')
+            except (TypeError, ValueError):
+                init = None
+
+            def on_change(ev):
+                picked = ev.control.value
+                if picked:
+                    field.value = picked.strftime('%Y-%m-%d')
+                    self.page.update()
+
+            self.page.open(ft.DatePicker(
+                first_date=datetime.datetime(2024, 1, 1),
+                last_date=datetime.datetime(2045, 12, 31),
+                value=init,
+                help_text=f"{title}：选日期",
+                cancel_text="取消", confirm_text="就用这天",
+                on_change=on_change,
+            ))
+
+        return ft.IconButton(
+            ft.Icons.CALENDAR_MONTH, icon_size=20, tooltip="选日期",
+            icon_color=ft.Colors.BLUE_700, on_click=pick,
+            style=ft.ButtonStyle(padding=ft.padding.all(4)))
+
+    def _build_stats(self):
+        def tile(key, label, color):
+            val = ft.Text("0", size=14, weight=ft.FontWeight.BOLD, color=color)
+            self._stat_vals[key] = val
+            return ft.Container(
+                content=ft.Column([
+                    val,
+                    ft.Text(label, size=9, color=ft.Colors.GREY_600),
+                ], spacing=0, tight=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                expand=True, padding=ft.padding.symmetric(vertical=4),
+                bgcolor=self._hex_bg("#4a9eff", 0.10), border_radius=8)
+
+        return ft.Container(
+            content=ft.Row([
+                tile('total', '记录条数', '#1565C0'),
+                tile('use', '使用/兑换', '#2E7D32'),
+                tile('open', '开启', '#AB47BC'),
+                tile('synth', '合成', '#8E24AA'),
+                tile('admin', '管理员操作', '#C62828'),
+            ], spacing=4),
+            padding=4, bgcolor=ft.Colors.WHITE, border_radius=10)
 
     def build(self):
         self._user_tf = ft.TextField(hint_text="用户ID(留空查全部)",
@@ -55,15 +136,33 @@ class OperationHistoryTab(AdminBaseTab):
                                  shape=ft.RoundedRectangleBorder(radius=8),
                                  padding=ft.padding.all(7)),
         )
+        self._start_tf = ft.TextField(
+            hint_text="开始日期", expand=True, height=34, border_radius=8,
+            text_size=12, dense=True,
+            content_padding=ft.padding.symmetric(horizontal=10, vertical=0))
+        self._end_tf = ft.TextField(
+            hint_text="结束日期", expand=True, height=34, border_radius=8,
+            text_size=12, dense=True,
+            content_padding=ft.padding.symmetric(horizontal=10, vertical=0))
+        search_card = ft.Container(
+            content=ft.Column([
+                ft.Row([self._user_tf, self._type_dd, self._search_ring, btn],
+                       spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.Row([
+                    self._start_tf, self._date_button(self._start_tf, "开始日期"),
+                    ft.Text("至", size=10, color=ft.Colors.GREY_500),
+                    self._end_tf, self._date_button(self._end_tf, "结束日期"),
+                ], spacing=2, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ], spacing=6, tight=True),
+            padding=8, bgcolor=ft.Colors.WHITE, border_radius=10,
+            shadow=ft.BoxShadow(blur_radius=6, color="#10000000",
+                                offset=ft.Offset(0, 2)))
         self._list_view = ft.ListView(spacing=3, expand=True)
-        return ft.Column([
-            ft.Row([self._user_tf, self._type_dd, self._search_ring, btn], spacing=6,
-                   vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            self._list_view,
-        ], spacing=4, expand=True)
+        return ft.Column([search_card, self._build_stats(), self._list_view],
+                         spacing=6, expand=True)
 
     async def load_data(self):
-        await self._reload(None, "全部")
+        await self._reload(None, "全部", '', '')
 
     def _do_search(self):
         uid = None
@@ -73,17 +172,29 @@ class OperationHistoryTab(AdminBaseTab):
             except ValueError:
                 self.snack("请输入有效的用户ID")
                 return
+        start, err = _parse_day(self._start_tf.value, "开始日期")
+        if err:
+            self.snack(err)
+            return
+        end, err = _parse_day(self._end_tf.value, "结束日期")
+        if err:
+            self.snack(err)
+            return
+        if start and end and start > end:
+            self.snack("开始日期不能晚于结束日期")
+            return
         self._search_ring.visible = True
         try:
             if self._search_ring.page is not None:
                 self._search_ring.update()
         except Exception:
             pass
-        self.page.run_task(self._reload, uid, self._type_dd.value)
+        self.page.run_task(self._reload, uid, self._type_dd.value, start, end)
 
-    def _build_sql(self, user_id, op_type, limit, offset=None):
-        # 主记录：排除 admin_grant 和 open_gift_extra（掉落记录单独查询，避免 LIMIT 截断）
-        where = "WHERE operation_type NOT IN ('admin_grant', 'open_gift_extra')"
+    def _where_clause(self, user_id, op_type, start='', end=''):
+        """主记录与统计共用的筛选条件，保证统计口径和列表一致。"""
+        # 只排除 open_gift_extra（它是开箱的掉落明细，跟着主行一起渲染，避免重复计数）
+        where = "WHERE operation_type != 'open_gift_extra'"
         params = []
         if user_id:
             where += " AND user_id=?"
@@ -91,6 +202,35 @@ class OperationHistoryTab(AdminBaseTab):
         if op_type and op_type != "全部":
             where += " AND operation_type=?"
             params.append(op_type)
+        if start:
+            where += " AND operation_time >= ?"
+            params.append(f"{start} 00:00:00")
+        if end:
+            where += " AND operation_time < ?"
+            params.append(_next_day(end))
+        return where, params
+
+    def _stats_sql(self, user_id, op_type, start='', end=''):
+        where, params = self._where_clause(user_id, op_type, start, end)
+        # 所有类型都要落到格子里，否则“记录条数”会比各格之和大
+        # （云端就漏了 335 条 synthesize、1 条 use_key、83 条 admin_grant）
+        sql = ("SELECT COUNT(*) AS c, "
+               "COALESCE(SUM(CASE WHEN operation_type IN "
+               "('use','use_coupon','exchange','use_key') "
+               "THEN 1 ELSE 0 END), 0) AS use_cnt, "
+               "COALESCE(SUM(CASE WHEN operation_type = 'open_gift' "
+               "THEN 1 ELSE 0 END), 0) AS open_cnt, "
+               "COALESCE(SUM(CASE WHEN operation_type = 'synthesize' "
+               "THEN 1 ELSE 0 END), 0) AS synth_cnt, "
+               "COALESCE(SUM(CASE WHEN operation_type IN "
+               "('admin_edit','admin_delete','admin_grant') "
+               "THEN 1 ELSE 0 END), 0) AS admin_cnt "
+               f"FROM item_operation_history {where}")
+        return sql, params
+
+    def _build_sql(self, user_id, op_type, limit, offset=None,
+                   start='', end=''):
+        where, params = self._where_clause(user_id, op_type, start, end)
         if offset is not None:
             params.extend([limit, offset])
         else:
@@ -142,32 +282,62 @@ class OperationHistoryTab(AdminBaseTab):
                 print(f"[operation_history] 查询掉落记录失败: {e}")
         return all_drops
 
-    async def _reload(self, user_id, op_type):
-        import asyncio
+    def _merge_drops(self, rows, drops):
+        """把掉落记录插到对应开箱行后面。
+
+        以前直接 rows + drops，掉落全堆在列表末尾，看起来像“最后一个开箱掉的”
+        """
+        rows = list(rows or [])
+        if not drops:
+            return rows
+        bucket = {}
+        for d in drops:
+            key = (d.get('user_id'), d.get('item_id'),
+                   str(d.get('operation_time', ''))[:19])
+            bucket.setdefault(key, []).append(d)
+        merged = []
+        for r in rows:
+            merged.append(r)
+            if r.get('operation_type') == 'open_gift':
+                key = (r.get('user_id'), r.get('item_id'),
+                       str(r.get('operation_time', ''))[:19])
+                merged.extend(bucket.pop(key, []))
+        # 找不到主行的掉落兜底放末尾，避免直接丢数据
+        for rest in bucket.values():
+            merged.extend(rest)
+        return merged
+
+    async def _reload(self, user_id, op_type, start='', end=''):
         await asyncio.sleep(0.05)
         self._current_uid = user_id
         self._current_type = op_type
+        self._current_start = start
+        self._current_end = end
         self._loaded = 0
         self._has_more = True
 
         def _query():
             try:
-                sql, params = self._build_sql(user_id, op_type, INITIAL_LIMIT + 1)
-                return self.db.fetch_all(sql, params), None
+                sql, params = self._build_sql(user_id, op_type, INITIAL_LIMIT + 1,
+                                              start=start, end=end)
+                stats_sql, stats_params = self._stats_sql(user_id, op_type, start, end)
+                return self.db.fetch_all(sql, params), self.db.fetch_one(
+                    stats_sql, stats_params), None
             except Exception as e:
-                return None, str(e)
+                return None, None, str(e)
 
-        rows, err = await asyncio.to_thread(_query)
+        rows, stats, err = await asyncio.to_thread(_query)
         if err:
             self.snack(f"加载失败: {err}")
             self._search_ring.visible = False
             return
+        self._apply_stats(stats)
         rows = rows or []
         self._has_more = len(rows) > INITIAL_LIMIT
         rows = rows[:INITIAL_LIMIT]
         # 追加对应的掉落记录（避免 LIMIT 截断）
         drops = await asyncio.to_thread(lambda: self._fetch_drop_records(rows, user_id))
-        all_rows = rows + (drops or [])
+        all_rows = self._merge_drops(rows, drops)
         self._loaded = len(rows)
         self._render_rows(all_rows, replace=True)
         self._search_ring.visible = False
@@ -177,8 +347,28 @@ class OperationHistoryTab(AdminBaseTab):
         except Exception:
             pass
 
+    def _apply_stats(self, stats):
+        stats = stats or {}
+        try:
+            total = int(stats.get('c') or 0)
+            use_cnt = int(stats.get('use_cnt') or 0)
+            open_cnt = int(stats.get('open_cnt') or 0)
+            synth_cnt = int(stats.get('synth_cnt') or 0)
+            admin_cnt = int(stats.get('admin_cnt') or 0)
+        except (TypeError, ValueError):
+            total = use_cnt = open_cnt = synth_cnt = admin_cnt = 0
+        for key, val in (('total', total), ('use', use_cnt),
+                         ('open', open_cnt), ('synth', synth_cnt),
+                         ('admin', admin_cnt)):
+            lbl = (self._stat_vals or {}).get(key)
+            if lbl is not None:
+                lbl.value = str(val)
+        try:
+            self.page.update()
+        except Exception:
+            pass
+
     async def _load_more(self):
-        import asyncio
         if not self._has_more:
             return
         await asyncio.sleep(0.05)
@@ -188,7 +378,9 @@ class OperationHistoryTab(AdminBaseTab):
 
         def _query():
             try:
-                sql, params = self._build_sql(user_id, op_type, PAGE_SIZE + 1, offset)
+                sql, params = self._build_sql(
+                    user_id, op_type, PAGE_SIZE + 1, offset,
+                    start=self._current_start, end=self._current_end)
                 return self.db.fetch_all(sql, params), None
             except Exception as e:
                 return None, str(e)
@@ -205,7 +397,7 @@ class OperationHistoryTab(AdminBaseTab):
             self._has_more = False
         # 追加对应的掉落记录
         drops = await asyncio.to_thread(lambda: self._fetch_drop_records(rows, user_id))
-        all_rows = rows + (drops or [])
+        all_rows = self._merge_drops(rows, drops)
         self._loaded += len(rows)
         self._render_rows(all_rows, replace=False)
 
@@ -291,6 +483,8 @@ class OperationHistoryTab(AdminBaseTab):
             # ---- 第二行：操作描述（大字）----
             action_verb = {'use': '使用', 'use_coupon': '使用', 'exchange': '兑换',
                            'open_gift': '开启', 'synthesize': '合成',
+                           'use_key': '用钥匙开箱',
+                           'admin_grant': '管理员发放',
                            'admin_delete': '删除', 'admin_edit': '修改'}.get(op_type, tname)
             qty_str = f" ×{src_qty}" if src_qty and src_qty != 1 else ""
             title_text = f"{action_verb} {src_name}{qty_str}"

@@ -3,6 +3,12 @@ import asyncio
 import flet as ft
 from .reward_service import RewardService
 
+try:
+    from ui_components import show_toast
+except Exception:  # 打包环境找不到根级模块时退回 SnackBar
+    def show_toast(page, message, kind="info", duration=2.6):
+        page.open(ft.SnackBar(ft.Text(str(message)), duration=int(duration * 1000)))
+
 
 class _SilentLoading:
     """管理标签页专用：不触发全局遮罩，避免干扰首页/英语页的loading。"""
@@ -332,14 +338,18 @@ class AdminBaseTab:
         except Exception:
             pass
 
-    def snack(self, msg):
-        sb = ft.SnackBar(content=ft.Text(msg), duration=2000)
+    def snack(self, msg, kind="info"):
+        """顶层提示：压在当前弹窗之上，避免编辑弹窗里的校验消息被挡住。"""
         try:
-            self.page.open(sb)
-        except AttributeError:
-            self.page.snack_bar = sb
-            sb.open = True
-            self.page.update()
+            show_toast(self.page, msg, kind=kind)
+        except Exception:
+            sb = ft.SnackBar(content=ft.Text(msg), duration=2000)
+            try:
+                self.page.open(sb)
+            except AttributeError:
+                self.page.snack_bar = sb
+                sb.open = True
+                self.page.update()
 
     def confirm_dialog(self, title, content, on_confirm):
         def yes(e):

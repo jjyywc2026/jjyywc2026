@@ -1,5 +1,11 @@
 # pages/overview.py
 import flet as ft
+try:
+    from ui_components import show_toast as _toast
+except Exception:
+    def _toast(page, message, kind="info", duration=2.6):
+        page.open(ft.SnackBar(ft.Text(str(message)), duration=int(duration * 1000)))
+
 import asyncio
 import time
 import datetime
@@ -24,14 +30,8 @@ class OverviewPage:
         self._cache_ttl = 300
         self.content = ft.Column(spacing=4, scroll=ft.ScrollMode.ADAPTIVE)
 
-    def _snack(self, msg):
-        sb = ft.SnackBar(content=ft.Text(msg), duration=2000)
-        try:
-            self.page.open(sb)
-        except AttributeError:
-            self.page.snack_bar = sb
-            sb.open = True
-            self.page.update()
+    def _snack(self, msg, kind="info"):
+        _toast(self.page, msg, kind)
 
     async def load_data(self):
         self.loading.show("加载概览数据...")
@@ -243,20 +243,11 @@ class OverviewPage:
                     except Exception as e:
                         print(f"[overview] user_stats 读取失败，回退作答表: {e}")
 
-            # 答题次数优先用日聚合（已通过一致性自检）
-            if use_daily:
-                try:
-                    daily_attempts_row = self.db.fetch_one(
-                        f"SELECT COALESCE(SUM(attempts),0) as attempts "
-                        f"FROM user_word_daily {where}",
-                        params
-                    )
-                    d['total_attempts'] = int(daily_attempts_row['attempts'] or 0) if daily_attempts_row else 0
-                except Exception as e:
-                    print(f"[overview] 日聚合答题次数读取失败，回退作答表: {e}")
-                    d['total_attempts'] = attempts_records
-            else:
-                d['total_attempts'] = attempts_records
+            # 答题次数统一按「实际答题目数」统计（与热力图同口径）：
+            # 一题记一次，同一题错答重来不重复计数。
+            # 不再用日聚合 user_word_daily.attempts —— 它记的是提交次数，
+            # 错题重答会重复累加，数字比真实题数虚高，和热力图对不上。
+            d['total_attempts'] = attempts_records
 
             # 近30天：学习日/涉及单词数
             today = datetime.date.today()

@@ -1,6 +1,11 @@
 # pages/admin/reward_distribution.py
+import datetime
+
 import flet as ft
 from .base import AdminBaseTab
+
+# 发放记录每页条数：原来写死“最近 30 条”，更早的记录在 App 里翻不到
+_HIST_PAGE = 20
 
 
 class RewardDistributionTab(AdminBaseTab):
@@ -16,6 +21,8 @@ class RewardDistributionTab(AdminBaseTab):
         self._qty_tf = None
         self._reason_tf = None
         self._item_row = None
+        self._hist_limit = _HIST_PAGE
+        self._hist_more = False
 
     def build(self):
         self._user_tf = ft.TextField(label="用户ID", hint_text="输入用户ID",
@@ -72,8 +79,34 @@ class RewardDistributionTab(AdminBaseTab):
             form,
             ft.Container(height=8),
             ft.Text("最近发放记录", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_800),
+            self._build_stats(),
             self._list_view,
         ], spacing=8, expand=True)
+
+    def _build_stats(self):
+        """顶部统计：发放总条数 / 今日 / 涉及用户 / 物品礼包"""
+        self._stat_vals = {}
+
+        def tile(key, label, color):
+            val = ft.Text("0", size=14, weight=ft.FontWeight.BOLD, color=color)
+            self._stat_vals[key] = val
+            return ft.Container(
+                content=ft.Column([
+                    val,
+                    ft.Text(label, size=9, color=ft.Colors.GREY_600),
+                ], spacing=0, tight=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                expand=True, padding=ft.padding.symmetric(vertical=4),
+                bgcolor=self._hex_bg(color, 0.10), border_radius=8)
+
+        return ft.Container(
+            content=ft.Row([
+                tile('total', '发放条数', '#1565C0'),
+                tile('today', '今日', '#2E7D32'),
+                tile('users', '涉及用户', '#EF6C00'),
+                tile('items', '物品/礼包', '#8E24AA'),
+            ], spacing=4),
+            padding=4, bgcolor=ft.Colors.WHITE, border_radius=10)
 
     async def load_data(self):
         await self._load_history()
@@ -230,27 +263,58 @@ class RewardDistributionTab(AdminBaseTab):
         # 奖励发放记录在reward_distribution表（奖励历史），不再写入操作日志
         await self._load_history()
 
-    async def _load_history(self):
+    async def _load_history(self, reset=True):
         import asyncio
         await asyncio.sleep(0.05)
+        if reset:
+            self._hist_limit = _HIST_PAGE
+        self._hist_more = False
+        limit = self._hist_limit
 
         def _query():
             try:
-                return self.db.fetch_all(
+                # 多取 1 条判断“还有更多”；同一秒的记录用 id 兜底排序，翻页不会漏
+                rows = self.db.fetch_all(
                     """SELECT rd.id, rd.user_id, u.username, rd.reward_type, rd.reward_value,
                               rd.item_id, rd.item_quantity, rd.reason, rd.created_at,
                               i.name as item_name, i.quality as item_quality, i.category as item_category
-                       FROM (SELECT * FROM reward_distribution ORDER BY created_at DESC LIMIT 30) rd
+                       FROM (SELECT * FROM reward_distribution
+                             ORDER BY created_at DESC, id DESC LIMIT ?) rd
                        LEFT JOIN users u ON rd.user_id = u.user_id
                        LEFT JOIN items i ON rd.item_id = i.id
-                       ORDER BY rd.created_at DESC"""), None
+                       ORDER BY rd.created_at DESC, rd.id DESC""",
+                    [limit + 1])
+                stats = None
+                if reset:
+                    # 翻页时不重复算统计，只在整表刷新（进页面/发放完）时算一次
+                    today = datetime.datetime.now().strftime('%Y-%m-%d 00:00:00')
+                    stats = self.db.fetch_one(
+                        "SELECT COUNT(*) AS total, "
+                        "COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS today, "
+                        "COUNT(DISTINCT user_id) AS users, "
+                        "COALESCE(SUM(CASE WHEN reward_type IN ('item','gift') "
+                        "THEN 1 ELSE 0 END), 0) AS items "
+                        "FROM reward_distribution", [today])
+                return rows, stats, None
             except Exception as ex:
-                return None, str(ex)
+                return None, None, str(ex)
 
-        rows, err = await asyncio.to_thread(_query)
+        rows, stats, err = await asyncio.to_thread(_query)
         if err:
             self.snack(f"加载记录失败: {err}")
             return
+        if stats:
+            for key, col in (('total', 'total'), ('today', 'today'),
+                             ('users', 'users'), ('items', 'items')):
+                lbl = (self._stat_vals or {}).get(key)
+                if lbl is not None:
+                    try:
+                        lbl.value = str(int(stats.get(col) or 0))
+                    except (TypeError, ValueError):
+                        lbl.value = '0'
+        rows = rows or []
+        self._hist_more = len(rows) > limit
+        rows = rows[:limit]
         type_names = {'score': '积分', 'experience': '经验', 'star': '星星',
                       'item': '物品', 'lottery': '抽奖', 'gift': '礼包'}
         tiles = []
@@ -292,5 +356,23 @@ class RewardDistributionTab(AdminBaseTab):
             ))
         if not tiles:
             tiles.append(self._empty("暂无发放记录"))
+        if self._hist_more:
+            tiles.append(ft.Container(
+                content=self._action_button("加载更多", ft.Icons.EXPAND_MORE,
+                                            self._on_more_click, ft.Colors.BLUE_600),
+                alignment=ft.alignment.center,
+                padding=ft.padding.symmetric(vertical=8)))
+        else:
+            tiles.append(ft.Text(f"共加载 {len(rows)} 条记录", size=10,
+                                 color=ft.Colors.GREY_500, text_align=ft.TextAlign.CENTER))
         self._list_view.controls = tiles
         self.page.update()
+
+    async def _load_more_history(self):
+        if not self._hist_more:
+            return
+        self._hist_limit += _HIST_PAGE
+        await self._load_history(reset=False)
+
+    def _on_more_click(self, e):
+        self.page.run_task(self._load_more_history)

@@ -1,5 +1,11 @@
 # pages/barchart.py
 import flet as ft
+try:
+    from ui_components import show_toast as _toast
+except Exception:
+    def _toast(page, message, kind="info", duration=2.6):
+        page.open(ft.SnackBar(ft.Text(str(message)), duration=int(duration * 1000)))
+
 import time
 import asyncio
 from colorsys import hsv_to_rgb
@@ -117,14 +123,8 @@ class BarChartPage:
     # ================================================================
     # 用户切换（标签页内 BottomSheet）
     # ================================================================
-    def _snack(self, msg):
-        sb = ft.SnackBar(content=ft.Text(msg), duration=2000)
-        try:
-            self.page.open(sb)
-        except AttributeError:
-            self.page.snack_bar = sb
-            sb.open = True
-            self.page.update()
+    def _snack(self, msg, kind="info"):
+        _toast(self.page, msg, kind)
 
     def _load_user_list(self):
         if not self.is_admin:

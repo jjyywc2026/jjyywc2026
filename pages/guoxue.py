@@ -1,5 +1,11 @@
 # pages/guoxue.py
 import flet as ft
+try:
+    from ui_components import show_toast as _toast
+except Exception:
+    def _toast(page, message, kind="info", duration=2.6):
+        page.open(ft.SnackBar(ft.Text(str(message)), duration=int(duration * 1000)))
+
 import asyncio
 import datetime
 from collections import defaultdict
@@ -177,7 +183,7 @@ class GuoxuePage:
                     ft.Container(expand=empty, height=22),
                 ], spacing=0),
                 tooltip=tip,
-                on_click=lambda e, t=tip: self.page.open(ft.SnackBar(content=ft.Text(t), duration=2000))),
+                on_click=lambda e, t=tip: _toast(self.page, t)),
             ft.Container(width=44, content=ft.Text(f"{value:.1f}{value_suffix}" if isinstance(value, float) else f"{value}{value_suffix}", size=10, color=color,
                             weight=ft.FontWeight.W_600, text_align=ft.TextAlign.RIGHT, no_wrap=True)),
         ], spacing=5, vertical_alignment=ft.CrossAxisAlignment.CENTER)
@@ -353,8 +359,7 @@ class GuoxuePage:
                     border=ft.border.all(2, "white"),
                     shadow=ft.BoxShadow(blur_radius=3, color="#30000000", offset=ft.Offset(0, 1)),
                     tooltip=tip,
-                    on_click=lambda e, t=tip: self.page.open(
-                        ft.SnackBar(content=ft.Text(t), duration=2000))),
+                    on_click=lambda e, t=tip: _toast(self.page, t)),
                 ft.Container(width=2, height=stem_h,
                     gradient=ft.LinearGradient(
                         begin=ft.alignment.top_center, end=ft.alignment.bottom_center,
@@ -601,15 +606,15 @@ class GuoxuePage:
         except Exception:
             tbl_check = []
         if not tbl_check:
-            self.page.open(ft.SnackBar(content=ft.Text("题目数据未同步，请在登录时开启数据同步"), duration=3000))
+            _toast(self.page, "题目数据未同步，请在登录时开启数据同步", "warn", 3.0)
             return
         try:
             row = self._q("SELECT question, option_a, option_b, option_c, option_d, answer, explanation, category, difficulty FROM questions WHERE id=?", [qid])
         except Exception as e:
-            self.page.open(ft.SnackBar(content=ft.Text(f"查询失败：{e}"), duration=3000))
+            _toast(self.page, f"查询失败：{e}", "error", 3.0)
             return
         if not row:
-            self.page.open(ft.SnackBar(content=ft.Text(f"题目 {qid} 详情未找到"), duration=2000))
+            _toast(self.page, f"题目 {qid} 详情未找到", "warn")
             return
         q = row[0]
         ans_map = {1: 'A', 2: 'B', 3: 'C', 4: 'D'}

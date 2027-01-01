@@ -10,6 +10,9 @@ _MACHINE_STATUS_TEXT = {
     'login_screen': '登录页', 'offline': '离线', 'unknown': '未知',
 }
 
+# 发送记录每页条数
+_MSG_PAGE = 30
+
 
 class MessageAdminTab(AdminBaseTab):
     """消息公告发送模块：给指定用户、指定机器或全部用户发送系统消息"""
@@ -30,6 +33,12 @@ class MessageAdminTab(AdminBaseTab):
         self._users = []
         # [(machine_id, hostname, status, current_user_id, current_username)]
         self._machines = []
+        # 发送记录分页：每页 30 条，“加载更多”累加
+        self._msg_limit = _MSG_PAGE
+        self._msg_more = False
+        self._all_msgs = []
+        self._stat_vals = {}
+        self._more_bar = None
 
     def build(self):
         # 用户下拉
@@ -141,13 +150,41 @@ class MessageAdminTab(AdminBaseTab):
         self._form_card = form_card
         # 历史列表
         self._list_view = ft.ListView(spacing=2, expand=True)
+        self._more_bar = ft.Container(content=ft.Row([]), padding=ft.padding.symmetric(vertical=2))
         return ft.Column([
             form_card,
             ft.Container(height=6),
             ft.Text("最近发送记录", size=12, weight=ft.FontWeight.W_600,
                     color=ft.Colors.GREY_600),
+            self._build_stats(),
             self._list_view,
+            self._more_bar,
         ], spacing=4, expand=True)
+
+    def _build_stats(self):
+        """顶部统计：消息总条数 / 今日 / 涉及用户 / 机器定向"""
+        self._stat_vals = {}
+
+        def tile(key, label, color):
+            val = ft.Text("0", size=14, weight=ft.FontWeight.BOLD, color=color)
+            self._stat_vals[key] = val
+            return ft.Container(
+                content=ft.Column([
+                    val,
+                    ft.Text(label, size=9, color=ft.Colors.GREY_600),
+                ], spacing=0, tight=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                expand=True, padding=ft.padding.symmetric(vertical=4),
+                bgcolor=self._hex_bg(color, 0.10), border_radius=8)
+
+        return ft.Container(
+            content=ft.Row([
+                tile('total', '消息总数', '#1565C0'),
+                tile('today', '今日发送', '#2E7D32'),
+                tile('users', '涉及用户', '#EF6C00'),
+                tile('machines', '机器定向', '#6A1B9A'),
+            ], spacing=4),
+            padding=4, bgcolor=ft.Colors.WHITE, border_radius=10)
 
     async def load_data(self):
         await self._reload()
@@ -264,32 +301,104 @@ class MessageAdminTab(AdminBaseTab):
         ]
         # 加载机器列表
         await self._reload_machines(update=False)
-        # 加载最近发送记录
-        def _query_msgs():
+        # 加载最近发送记录（分页 + 统计）
+        await self._load_msgs(reset=True)
+
+    async def _load_msgs(self, reset=True):
+        """发送记录分页加载：reset=True 回到第一页，False 在原有基础上多加载一页"""
+        await asyncio.sleep(0.05)
+        if reset:
+            self._msg_limit = _MSG_PAGE
+        else:
+            # 点“加载更多”就多要一页，否则永远只拿到第一页
+            self._msg_limit += _MSG_PAGE
+        limit = self._msg_limit
+
+        def _query():
             try:
-                return self.db.fetch_all(
+                rows = self.db.fetch_all(
                     """SELECT m.*, u.username, ms.hostname AS machine_hostname
                        FROM (SELECT * FROM user_messages
-                             ORDER BY created_at DESC LIMIT 50) m
+                             ORDER BY created_at DESC LIMIT ?) m
                        LEFT JOIN users u ON m.user_id=u.user_id
                        LEFT JOIN machine_status ms ON m.machine_id=ms.machine_id
-                       ORDER BY m.created_at DESC""")
+                       ORDER BY m.created_at DESC""", [limit + 1])
             except Exception:
                 # machine_status 缺失/异常时退回不带机器名的查询，保证列表照样能看
-                return self.db.fetch_all(
-                    """SELECT m.*, u.username, '' AS machine_hostname
-                       FROM (SELECT * FROM user_messages
-                             ORDER BY created_at DESC LIMIT 50) m
-                       LEFT JOIN users u ON m.user_id=u.user_id
-                       ORDER BY m.created_at DESC""")
-        msgs = await asyncio.to_thread(_query_msgs)
-        self._render_list(msgs or [])
+                try:
+                    rows = self.db.fetch_all(
+                        """SELECT m.*, u.username, '' AS machine_hostname
+                           FROM (SELECT * FROM user_messages
+                                 ORDER BY created_at DESC LIMIT ?) m
+                           LEFT JOIN users u ON m.user_id=u.user_id
+                           ORDER BY m.created_at DESC""", [limit + 1])
+                except Exception as e2:
+                    return None, None, str(e2)
+            stats = None
+            if reset:
+                # 统计只在进页面/发送完刷新时算一次，翻页不重复请求
+                try:
+                    today = datetime.now().strftime('%Y-%m-%d 00:00:00')
+                    stats = self.db.fetch_one(
+                        "SELECT COUNT(*) AS total, "
+                        "COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS today, "
+                        "COUNT(DISTINCT CASE WHEN user_id > 0 THEN user_id END) AS users, "
+                        "COALESCE(SUM(CASE WHEN machine_id IS NOT NULL AND machine_id != '' "
+                        "THEN 1 ELSE 0 END), 0) AS machines "
+                        "FROM user_messages", [today])
+                except Exception:
+                    stats = None
+            return rows, stats, None
+
+        rows, stats, err = await asyncio.to_thread(_query)
+        if err:
+            self.snack(f"加载记录失败: {err}")
+            return
+        if stats:
+            for key in ('total', 'today', 'users', 'machines'):
+                lbl = (self._stat_vals or {}).get(key)
+                if lbl is not None:
+                    try:
+                        lbl.value = str(int(stats.get(key) or 0))
+                    except (TypeError, ValueError):
+                        lbl.value = '0'
+        rows = rows or []
+        self._msg_more = len(rows) > limit
+        # 每次都是从最新一条往下取，直接覆盖；避免“加载更多”时把头部重复追加
+        self._all_msgs = list(rows[:limit])
+        self._render_list(self._all_msgs)
+        self._update_more_bar()
         try:
             self._user_dd.update()
             self._machine_dd.update()
             self._list_view.update()
+            self._more_bar.update()
         except Exception:
             pass
+
+    def _update_more_bar(self):
+        """底部：还有更多就给按钮，否则给“共加载 N 条”尾注"""
+        if not self._more_bar:
+            return
+        if self._msg_more:
+            btn = ft.ElevatedButton(
+                "加载更多", icon=ft.Icons.EXPAND_MORE,
+                on_click=lambda e: self.page.run_task(self._load_msgs, False),
+                style=ft.ButtonStyle(bgcolor=ft.Colors.BLUE_50, color=ft.Colors.BLUE_700,
+                                     shape=ft.RoundedRectangleBorder(radius=8),
+                                     padding=ft.padding.symmetric(horizontal=14, vertical=6)))
+            self._more_bar.content = ft.Row([btn], alignment=ft.MainAxisAlignment.CENTER)
+        elif self._all_msgs:
+            total = ''
+            lbl = (self._stat_vals or {}).get('total')
+            if lbl is not None and lbl.value not in ('', '0'):
+                total = f" / 共 {lbl.value} 条"
+            self._more_bar.content = ft.Row([
+                ft.Text(f"已显示 {len(self._all_msgs)} 条{total}", size=10,
+                        color=ft.Colors.GREY_500)
+            ], alignment=ft.MainAxisAlignment.CENTER)
+        else:
+            self._more_bar.content = ft.Row([])
 
     def _render_list(self, msgs):
         type_colors = {
@@ -304,12 +413,14 @@ class MessageAdminTab(AdminBaseTab):
             'timelimit': ft.Colors.INDIGO_600,
             'card': ft.Colors.PINK_600,
             'task': ft.Colors.CYAN_600,
+            'system_notify': ft.Colors.BLUE_GREY_700,
         }
         type_names = {
             'announcement': '公告', 'system': '系统', 'reward': '奖励',
             'warning': '警告', 'activity': '活动', 'gift': '礼包',
-'achievement': '成就', 'backpack': '背包',
+            'achievement': '成就', 'backpack': '背包',
             'timelimit': '时限', 'card': '赋能卡', 'task': '任务',
+            'system_notify': '系统通知',
         }
         tiles = []
         for m in msgs:

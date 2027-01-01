@@ -51,6 +51,29 @@ class ItemManagementTab(AdminBaseTab):
         self._qualities = []
         self._default_categories = ["普通", "钥匙", "礼包", "材料", "消耗品", "装备", "特殊卡片"]
         self._default_qualities = ["普通", "高级", "稀有", "史诗", "传奇", "神秘"]
+        self._stat_vals = {}
+
+    def _build_stats(self):
+        def tile(key, label, color):
+            val = ft.Text("0", size=14, weight=ft.FontWeight.BOLD, color=color)
+            self._stat_vals[key] = val
+            return ft.Container(
+                content=ft.Column([
+                    val,
+                    ft.Text(label, size=9, color=ft.Colors.GREY_600),
+                ], spacing=0, tight=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                expand=True, padding=ft.padding.symmetric(vertical=4),
+                bgcolor=self._hex_bg("#4a9eff", 0.10), border_radius=8)
+
+        return ft.Container(
+            content=ft.Row([
+                tile('total', '物品数', '#1565C0'),
+                tile('cat', '分类数', '#2E7D32'),
+                tile('quality', '品质种类', '#6A1B9A'),
+                tile('stack', '可堆叠', '#EF6C00'),
+            ], spacing=4),
+            padding=4, bgcolor=ft.Colors.WHITE, border_radius=10)
 
     def build(self):
         search_row, self._search_tf = self._search_bar("搜索物品", "输入物品名称或ID", self._do_search)
@@ -65,6 +88,7 @@ class ItemManagementTab(AdminBaseTab):
         return ft.Column([
             ft.Row([ft.Container(content=search_row, expand=True), add_btn], spacing=6,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            self._build_stats(),
             self._list_view,
         ], spacing=4, expand=True)
 
@@ -95,6 +119,20 @@ class ItemManagementTab(AdminBaseTab):
         if err:
             self.snack(f"加载失败: {err}")
             return
+        # 顶部统计：与当前列表口径一致（搜索结果也算当前口径）
+        try:
+            total = len(rows or [])
+            cats = {str(r.get('category')).strip() for r in (rows or []) if r.get('category')}
+            quals = {str(r.get('quality')).strip() for r in (rows or []) if r.get('quality')}
+            stackable = sum(1 for r in (rows or [])
+                            if str(r.get('stackable')).lower() in ('1', 'true'))
+            for key, val in (('total', total), ('cat', len(cats)),
+                             ('quality', len(quals)), ('stack', stackable)):
+                lbl = (self._stat_vals or {}).get(key)
+                if lbl is not None:
+                    lbl.value = str(val)
+        except Exception as e:
+            print(f"[物品] 统计失败: {e}")
         # 顺手缓存分类/品质，供编辑弹窗直接使用（只在全量列表时刷新，避免被搜索结果覆盖）
         if not (keyword and keyword.strip()):
             try:
